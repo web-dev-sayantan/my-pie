@@ -8,7 +8,10 @@
     "dev": "tsx watch src/index.ts",
     "typecheck": "tsc --noEmit",
     "test:loop": "node --import tsx src/verify.ts",
-    "check": "tsc --noEmit && node --import tsx src/verify.ts"
+    "check": "tsc --noEmit && node --import tsx src/verify.ts",
+    "demo:seed": "tsx demo/seed-demo-db.ts",
+    "demo:xray": "tsx demo/xray.ts",
+    "demo:reset": "node demo/reset-sandbox.mjs"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.17.0",
