@@ -12,6 +12,31 @@ import type {
 const DEFAULT_MAX_TOKENS = 4096;
 const DEFAULT_MAX_ITERATIONS = 10;
 
+function createTurnSignal(
+  parentSignal?: AbortSignal,
+  timeoutMs?: number,
+): { signal?: AbortSignal; cleanup: () => void } {
+  if (timeoutMs === undefined || timeoutMs <= 0) {
+    return { signal: parentSignal, cleanup: () => {} };
+  }
+
+  const timeoutController = new AbortController();
+  const timer = setTimeout(() => {
+    const err = new Error(`Model turn timed out after ${timeoutMs}ms`);
+    err.name = "TimeoutError";
+    timeoutController.abort(err);
+  }, timeoutMs);
+
+  const signal = parentSignal
+    ? AbortSignal.any([parentSignal, timeoutController.signal])
+    : timeoutController.signal;
+
+  return {
+    signal,
+    cleanup: () => clearTimeout(timer),
+  };
+}
+
 async function executeToolCall(
   call: ToolCall,
   toolMap: Map<string, ToolDefinition<any>>,
@@ -67,11 +92,14 @@ export async function* runAgentLoop(
     maxTokens = DEFAULT_MAX_TOKENS,
     maxIterations = DEFAULT_MAX_ITERATIONS,
     promptCaching = true,
+    signal,
+    turnTimeoutMs,
   } = options;
 
   const toolMap = new Map(tools.map((tool) => [tool.name, tool]));
 
   for (let iteration = 1; iteration <= maxIterations; iteration++) {
+    signal?.throwIfAborted();
     yield { type: "iteration_start", iteration };
 
     let assistantMessage: Extract<Message, { role: "assistant" }> | undefined;
@@ -83,22 +111,33 @@ export async function* runAgentLoop(
       cacheWriteTokens: 0,
     };
 
+    const { signal: turnSignal, cleanup: cleanupTurnTimer } = createTurnSignal(
+      signal,
+      turnTimeoutMs,
+    );
+
     // 1. Stream one turn through the active provider adapter.
-    for await (const event of provider.streamTurn({
-      model,
-      system,
-      messages,
-      tools,
-      maxTokens,
-      promptCaching,
-    })) {
-      if (event.type === "text_delta") {
-        yield { type: "text_delta", text: event.text };
-      } else if (event.type === "response_complete") {
-        assistantMessage = event.assistantMessage;
-        stopReason = event.stopReason;
-        usage = event.usage;
+    try {
+      for await (const event of provider.streamTurn({
+        model,
+        system,
+        messages,
+        tools,
+        maxTokens,
+        promptCaching,
+        signal: turnSignal,
+      })) {
+        turnSignal?.throwIfAborted();
+        if (event.type === "text_delta") {
+          yield { type: "text_delta", text: event.text };
+        } else if (event.type === "response_complete") {
+          assistantMessage = event.assistantMessage;
+          stopReason = event.stopReason;
+          usage = event.usage;
+        }
       }
+    } finally {
+      cleanupTurnTimer();
     }
 
     if (!assistantMessage) {
@@ -125,6 +164,7 @@ export async function* runAgentLoop(
     const results: ToolResult[] = [];
 
     for (const call of assistantMessage.toolCalls) {
+      signal?.throwIfAborted();
       yield {
         type: "tool_start",
         id: call.id,

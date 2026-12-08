@@ -203,7 +203,9 @@ export function createOpenAICompatibleProvider(
           : Boolean(options.explicitCacheControl);
 
       const params = buildOpenAIRequest(request, { explicitCacheControl });
-      const stream = await client.chat.completions.create(params);
+      const stream = await client.chat.completions.create(params, {
+        signal: request.signal,
+      });
 
       let text = "";
       let finishReason: string | null | undefined;
@@ -214,6 +216,7 @@ export function createOpenAICompatibleProvider(
 
       let usage: TokenUsage = {
         inputTokens: 0,
+        promptTokens: 0,
         outputTokens: 0,
         cacheReadTokens: 0,
         cacheWriteTokens: 0,
@@ -254,8 +257,11 @@ export function createOpenAICompatibleProvider(
           const details = chunk.usage.prompt_tokens_details as
             | { cached_tokens?: number; cache_write_tokens?: number }
             | undefined;
+          const promptTokens = chunk.usage.prompt_tokens ?? 0;
           usage = {
-            inputTokens: chunk.usage.prompt_tokens ?? 0,
+            inputTokens: promptTokens,
+            // OpenAI-compatible prompt_tokens already includes cached_tokens
+            promptTokens,
             outputTokens: chunk.usage.completion_tokens ?? 0,
             cacheReadTokens: details?.cached_tokens ?? 0,
             cacheWriteTokens: details?.cache_write_tokens ?? 0,

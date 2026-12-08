@@ -162,7 +162,9 @@ export function createAnthropicProvider(
       request: ModelTurnRequest,
     ): AsyncGenerator<ProviderStreamEvent, void, void> {
       const params = buildAnthropicRequest(request);
-      const stream = client.messages.stream(params);
+      const stream = client.messages.stream(params, {
+        signal: request.signal,
+      });
 
       for await (const event of stream) {
         if (
@@ -196,15 +198,21 @@ export function createAnthropicProvider(
         toolCalls,
       };
 
+      const cacheReadTokens = response.usage.cache_read_input_tokens ?? 0;
+      const cacheWriteTokens = response.usage.cache_creation_input_tokens ?? 0;
+
       yield {
         type: "response_complete",
         assistantMessage,
         stopReason: mapStopReason(response.stop_reason),
         usage: {
           inputTokens: response.usage.input_tokens,
+          // Anthropic's input_tokens excludes cached prefix tokens; sum all three for true prompt size
+          promptTokens:
+            response.usage.input_tokens + cacheReadTokens + cacheWriteTokens,
           outputTokens: response.usage.output_tokens,
-          cacheReadTokens: response.usage.cache_read_input_tokens ?? 0,
-          cacheWriteTokens: response.usage.cache_creation_input_tokens ?? 0,
+          cacheReadTokens,
+          cacheWriteTokens,
         },
       };
     },

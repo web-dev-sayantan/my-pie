@@ -7,32 +7,34 @@ import {
   resolveInitialProvider,
 } from "./providers/registry.js";
 import { createDefaultToolRegistry } from "./tool-registry.js";
-import type { LLMProvider, Message, TokenUsage } from "./types.js";
+import type { LLMProvider, Message } from "./types.js";
+import { createChalkRenderer } from "./ui/chalk-renderer.js";
+import type { Renderer } from "./ui/renderer.js";
 
 const BASE_SYSTEM_PROMPT = [
   "You are a concise, helpful coding assistant running inside a minimal first-principles agent harness.",
   "Use the available tools when you need to inspect or edit files in the workspace rather than guessing.",
 ].join(" ");
 
-function formatUsage(usage: TokenUsage): string {
-  const parts = [`in=${usage.inputTokens}`, `out=${usage.outputTokens}`];
-  if (usage.cacheReadTokens > 0 || usage.cacheWriteTokens > 0) {
-    parts.push(
-      `cache_read=${usage.cacheReadTokens}`,
-      `cache_write=${usage.cacheWriteTokens}`,
-    );
-  }
-  return parts.join(" ");
+const DEFAULT_TURN_TIMEOUT_MS = Number(process.env.TURN_TIMEOUT_MS) || 120_000;
+
+function isAbortError(err: unknown): boolean {
+  return (
+    err instanceof Error &&
+    (err.name === "AbortError" || err.name === "APIUserAbortError")
+  );
 }
 
 async function main() {
+  const renderer: Renderer = createChalkRenderer();
+
   let provider: LLMProvider;
   let model: string;
 
   try {
     ({ provider, model } = resolveInitialProvider(process.env));
   } catch (err) {
-    console.error(err instanceof Error ? err.message : String(err));
+    renderer.renderError(err instanceof Error ? err.message : String(err));
     process.exit(1);
   }
 
@@ -56,19 +58,34 @@ async function main() {
     : BASE_SYSTEM_PROMPT;
 
   const messages: Message[] = [];
-
   const rl = readline.createInterface({ input, output });
+  let activeTurnController: AbortController | null = null;
 
-  console.log(
-    `my-pie harness (provider: ${provider.id}, model: ${model}, cache: on, exposed tools: ${tools.length})`,
-  );
-  console.log(
-    "Commands: `/use <provider> [model]`, `/models`, `/model <name>`, `/cache on|off`, `/clear`, `/exit` (`/close`, `/quit`, `/q`)\n",
-  );
+  rl.on("SIGINT", () => {
+    if (activeTurnController) {
+      activeTurnController.abort(new Error("Cancelled by user"));
+    } else {
+      rl.close();
+    }
+  });
+
+  renderer.renderBanner({
+    providerId: provider.id,
+    model,
+    promptCaching,
+    exposedToolCount: tools.length,
+  });
 
   try {
     while (true) {
-      const userInput = (await rl.question("you> ")).trim();
+      let rawInput: string;
+      try {
+        rawInput = await rl.question(renderer.promptLabel());
+      } catch {
+        // readline closed (Ctrl+C at idle prompt or Ctrl+D)
+        break;
+      }
+      const userInput = rawInput.trim();
       if (!userInput) continue;
 
       if (["/exit", "/close", "/quit", "/q"].includes(userInput)) {
@@ -77,7 +94,7 @@ async function main() {
 
       if (userInput === "/clear") {
         messages.length = 0;
-        console.log("(conversation cleared)\n");
+        renderer.renderInfo("Conversation cleared.");
         continue;
       }
 
@@ -86,34 +103,23 @@ async function main() {
         if (arg === "on") promptCaching = true;
         else if (arg === "off") promptCaching = false;
         else promptCaching = !promptCaching;
-        console.log(`(prompt caching: ${promptCaching ? "on" : "off"})\n`);
+        renderer.renderInfo(`Prompt caching: ${promptCaching ? "on" : "off"}`);
         continue;
       }
 
       if (userInput === "/models") {
         if (!provider.listModels) {
-          console.log(`(provider "${provider.id}" does not support /models)\n`);
+          renderer.renderInfo(
+            `Provider "${provider.id}" does not support /models.`,
+          );
           continue;
         }
         try {
           const models = await provider.listModels();
-          if (models.length === 0) {
-            console.log(`(no models returned by ${provider.id})\n`);
-          } else {
-            const limit = 30;
-            console.log(`Available models on ${provider.id} (${models.length} total):`);
-            for (const id of models.slice(0, limit)) {
-              const marker = id === model ? "*" : " ";
-              console.log(`  ${marker} ${id}`);
-            }
-            if (models.length > limit) {
-              console.log(`  ... and ${models.length - limit} more`);
-            }
-            console.log("");
-          }
+          renderer.renderModels(provider.id, models, model);
         } catch (err) {
-          console.error(
-            `[error] Failed to list models: ${err instanceof Error ? err.message : String(err)}\n`,
+          renderer.renderError(
+            `Failed to list models: ${err instanceof Error ? err.message : String(err)}`,
           );
         }
         continue;
@@ -123,7 +129,7 @@ async function main() {
         const nextModel = userInput.slice("/model ".length).trim();
         if (nextModel) {
           model = nextModel;
-          console.log(`(switched model -> ${provider.id}:${model})\n`);
+          renderer.renderInfo(`Switched model → ${provider.id}:${model}`);
         }
         continue;
       }
@@ -131,8 +137,8 @@ async function main() {
       if (userInput.startsWith("/use ")) {
         const [, nextProviderId, nextModel] = userInput.split(/\s+/);
         if (!nextProviderId) {
-          console.log(
-            "Usage: /use <anthropic|openrouter|openai|omlx|ollama> [model]\n",
+          renderer.renderInfo(
+            "Usage: /use <anthropic|openrouter|openai|omlx|ollama> [model]",
           );
           continue;
         }
@@ -148,20 +154,22 @@ async function main() {
               // Keep "default" if the local server isn't reachable yet
             }
           }
-          console.log(
-            `(switched -> ${provider.id}:${model}; kept ${messages.length} history messages)\n`,
+          renderer.renderInfo(
+            `Switched → ${provider.id}:${model} (kept ${messages.length} history messages)`,
           );
         } catch (err) {
-          console.error(
-            `[error] ${err instanceof Error ? err.message : String(err)}\n`,
+          renderer.renderError(
+            err instanceof Error ? err.message : String(err),
           );
         }
         continue;
       }
 
+      const checkpoint = messages.length;
       messages.push({ role: "user", content: userInput });
 
-      let streamedTextInIteration = false;
+      const controller = new AbortController();
+      activeTurnController = controller;
 
       try {
         for await (const event of runAgentLoop({
@@ -171,59 +179,30 @@ async function main() {
           messages,
           tools,
           promptCaching,
+          signal: controller.signal,
+          turnTimeoutMs: DEFAULT_TURN_TIMEOUT_MS,
         })) {
-          switch (event.type) {
-            case "iteration_start":
-              streamedTextInIteration = false;
-              break;
-
-            case "text_delta":
-              if (!streamedTextInIteration) {
-                output.write("\nassistant> ");
-                streamedTextInIteration = true;
-              }
-              output.write(event.text);
-              break;
-
-            case "tool_start":
-              if (streamedTextInIteration) output.write("\n");
-              console.log(
-                `\n[tool:start] ${event.name}(${JSON.stringify(event.input)})`,
-              );
-              streamedTextInIteration = false;
-              break;
-
-            case "tool_end": {
-              const preview =
-                event.output.length > 200
-                  ? `${event.output.slice(0, 200)}...`
-                  : event.output;
-              const label = event.isError ? "tool:error" : "tool:done";
-              console.log(`[${label}] ${event.name} -> ${preview}`);
-              break;
-            }
-
-            case "turn_end":
-              if (streamedTextInIteration) output.write("\n");
-              console.log(`[tokens] ${formatUsage(event.usage)}`);
-              break;
-
-            case "max_iterations":
-              console.log(
-                `\n[loop] Stopped after reaching maxIterations (${event.iterations}).`,
-              );
-              break;
-          }
+          renderer.renderEvent(event);
         }
       } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        console.error(`\n[error] ${message}`);
-        if (messages.at(-1)?.role === "user") {
-          messages.pop();
+        // Atomic turn rollback: never leave half-completed tool loops or
+        // back-to-back user messages in history after an error or cancel.
+        messages.length = checkpoint;
+
+        if (controller.signal.aborted || isAbortError(err)) {
+          renderer.renderInfo("Turn cancelled (history rolled back).");
+        } else if (err instanceof Error && err.name === "TimeoutError") {
+          renderer.renderError(
+            `Model turn timed out after ${Math.round(DEFAULT_TURN_TIMEOUT_MS / 1000)}s.`,
+          );
+        } else {
+          renderer.renderError(err instanceof Error ? err.message : String(err));
         }
+      } finally {
+        activeTurnController = null;
       }
 
-      output.write("\n");
+      renderer.renderTurnSeparator();
     }
   } finally {
     rl.close();

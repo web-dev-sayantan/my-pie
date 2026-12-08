@@ -41,10 +41,19 @@ export type Message =
   | { role: "tool_results"; results: ToolResult[] };
 
 export interface TokenUsage {
+  /** Uncached (Anthropic) or total (OpenAI) input tokens reported by the SDK. */
   inputTokens: number;
+  /** True total prompt tokens sent to the model (including cached tokens). */
+  promptTokens: number;
   outputTokens: number;
   cacheReadTokens: number;
   cacheWriteTokens: number;
+}
+
+export interface ContextSnapshot {
+  usedTokens: number;
+  limitTokens: number;
+  percent: number;
 }
 
 export type StopReason = "end_turn" | "tool_use" | "max_tokens" | "other";
@@ -57,6 +66,8 @@ export interface ModelTurnRequest {
   maxTokens: number;
   /** Ask the provider adapter to apply its native prompt-caching strategy. */
   promptCaching: boolean;
+  /** Optional abort signal for turn cancellation or per-turn timeouts. */
+  signal?: AbortSignal;
 }
 
 export type ProviderStreamEvent =
@@ -99,9 +110,18 @@ export type LoopEvent =
       isError: boolean;
     }
   | {
+      type: "compaction";
+      stage: "mask_tools" | "llm_summary";
+      beforeTokens: number;
+      afterTokens: number;
+      clearedToolResults: number;
+      summarizedMessages: number;
+    }
+  | {
       type: "turn_end";
       stopReason: StopReason;
       usage: TokenUsage;
+      context?: ContextSnapshot;
     }
   | { type: "max_iterations"; iterations: number };
 
@@ -115,4 +135,8 @@ export interface AgentLoopOptions {
   maxTokens?: number;
   maxIterations?: number;
   promptCaching?: boolean;
+  /** Optional abort signal (e.g. from Ctrl+C) to cancel the active loop. */
+  signal?: AbortSignal;
+  /** Optional per-model-turn timeout in milliseconds. */
+  turnTimeoutMs?: number;
 }

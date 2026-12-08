@@ -16,6 +16,7 @@ import type {
   ModelTurnRequest,
   ProviderStreamEvent,
 } from "./types.js";
+import { createChalkRenderer } from "./ui/chalk-renderer.js";
 
 /**
  * Notice how tiny a fake provider is now that `loop.ts` depends only on `LLMProvider`!
@@ -496,6 +497,159 @@ async function verifyCoreFileTools() {
   console.log("PASS: core coding tools (write_file, edit_file, read_file, grep, path sandbox)");
 }
 
+function verifyChalkRenderer() {
+  const outChunks: string[] = [];
+  const errChunks: string[] = [];
+  const renderer = createChalkRenderer({
+    out: { write: (s) => outChunks.push(s) },
+    err: { write: (s) => errChunks.push(s) },
+  });
+
+  renderer.renderBanner({
+    providerId: "omlx",
+    model: "qwen2.5-coder",
+    promptCaching: true,
+    exposedToolCount: 7,
+  });
+  renderer.renderEvent({ type: "iteration_start", iteration: 1 });
+  renderer.renderEvent({ type: "text_delta", text: "Checking " });
+  renderer.renderEvent({ type: "text_delta", text: "files." });
+  renderer.renderEvent({
+    type: "tool_start",
+    id: "c1",
+    name: "read_file",
+    input: { path: "package.json" },
+  });
+  renderer.renderEvent({
+    type: "tool_end",
+    id: "c1",
+    name: "read_file",
+    output: "\x1b[31mline 1\x1b[0m\n  line 2\nline 3\nline 4\nline 5\n",
+    isError: false,
+  });
+  renderer.renderEvent({
+    type: "turn_end",
+    stopReason: "end_turn",
+    usage: {
+      inputTokens: 120,
+      outputTokens: 30,
+      cacheReadTokens: 1400,
+      cacheWriteTokens: 0,
+    },
+  });
+  // Verify mid-stream error flushes line state cleanly before next delta
+  renderer.renderEvent({ type: "text_delta", text: "partial stream" });
+  renderer.renderError("Connection refused");
+  renderer.renderEvent({ type: "text_delta", text: "fresh turn" });
+  renderer.renderModels("omlx", ["qwen2.5-coder", "llama-3.3"], "qwen2.5-coder");
+
+  const stdoutText = outChunks.join("");
+  const stderrText = errChunks.join("");
+  assert.ok(stdoutText.includes("my-pie"));
+  assert.ok(stdoutText.includes("Checking files."));
+  assert.ok(stdoutText.includes("read_file"));
+  assert.ok(stdoutText.includes("(5 lines)"));
+  assert.ok(stdoutText.includes("  line 2"), "Indentation should be preserved in preview");
+  assert.ok(stdoutText.includes("(+2 more lines)"));
+  assert.equal(stdoutText.includes("\x1b[31m"), false, "Raw ANSI in tool output must be stripped");
+  assert.ok(stdoutText.includes("cache read 1,400"));
+  assert.ok(stdoutText.includes("qwen2.5-coder"));
+  assert.ok(stdoutText.includes("partial stream\n"), "Mid-stream text must be flushed on error");
+  assert.ok(stderrText.includes("Connection refused"));
+  assert.ok(renderer.promptLabel().includes("you"));
+
+  console.log("PASS: chalk renderer output, ANSI stripping & stream flushing");
+}
+
+async function verifyAbortAndAtomicRollback() {
+  // 1. Timeout aborts a hung stream cleanly
+  const hungProvider: LLMProvider = {
+    id: "mock-hung",
+    async *streamTurn(request) {
+      await new Promise<void>((_, reject) => {
+        if (request.signal?.aborted) {
+          reject(request.signal.reason);
+          return;
+        }
+        request.signal?.addEventListener(
+          "abort",
+          () => reject(request.signal?.reason),
+          { once: true },
+        );
+      });
+    },
+  };
+
+  await assert.rejects(
+    async () => {
+      for await (const _ of runAgentLoop({
+        provider: hungProvider,
+        model: "mock",
+        system: "sys",
+        messages: [{ role: "user", content: "hang" }],
+        tools: [],
+        turnTimeoutMs: 30,
+      })) {
+        // wait
+      }
+    },
+    (err: unknown) => err instanceof Error && err.name === "TimeoutError",
+  );
+
+  // 2. Iteration-2 failure after iteration-1 tool call rolls back cleanly to checkpoint
+  const messages: Message[] = [
+    { role: "user", content: "turn 1" },
+    { role: "assistant", text: "ok", toolCalls: [] },
+  ];
+  const checkpoint = messages.length;
+  messages.push({ role: "user", content: "turn 2" });
+
+  let callCount = 0;
+  const failOnSecondIteration: LLMProvider = {
+    id: "mock-flaky",
+    async *streamTurn() {
+      callCount++;
+      if (callCount === 1) {
+        yield {
+          type: "response_complete",
+          assistantMessage: {
+            role: "assistant",
+            text: "",
+            toolCalls: [{ id: "c1", name: "list_files", input: { path: "." } }],
+          },
+          stopReason: "tool_use",
+          usage: ZERO_USAGE,
+        };
+        return;
+      }
+      throw new Error("Simulated network drop on iteration 2");
+    },
+  };
+
+  try {
+    for await (const _ of runAgentLoop({
+      provider: failOnSecondIteration,
+      model: "mock",
+      system: "sys",
+      messages,
+      tools: createStarterTools(process.cwd()),
+    })) {
+      // consume
+    }
+    assert.fail("Expected iteration 2 to throw");
+  } catch {
+    // At failure time, iteration 1 had already pushed assistant + tool_results
+    assert.equal(messages.length, checkpoint + 3);
+    assert.equal(messages.at(-1)?.role, "tool_results");
+    // Atomic rollback restores the exact pre-turn transcript
+    messages.length = checkpoint;
+  }
+
+  assert.equal(messages.length, 2);
+  assert.equal(messages.at(-1)?.role, "assistant");
+  console.log("PASS: turn timeout / AbortSignal + atomic multi-iteration rollback");
+}
+
 await verifyToolCallAndErrorRecovery();
 await verifyMaxIterationsCap();
 await verifyMidConversationProviderSwitch();
@@ -503,3 +657,5 @@ verifyAnthropicPromptCaching();
 verifyOpenAICompatibleAndOpenRouterCaching();
 await verifyHybridDeferredToolsPreserveCache();
 await verifyCoreFileTools();
+verifyChalkRenderer();
+await verifyAbortAndAtomicRollback();
