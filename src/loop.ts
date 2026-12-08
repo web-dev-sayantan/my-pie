@@ -1,0 +1,161 @@
+import type {
+  AgentLoopOptions,
+  LoopEvent,
+  Message,
+  StopReason,
+  TokenUsage,
+  ToolCall,
+  ToolDefinition,
+  ToolResult,
+} from "./types.js";
+
+const DEFAULT_MAX_TOKENS = 4096;
+const DEFAULT_MAX_ITERATIONS = 10;
+
+async function executeToolCall(
+  call: ToolCall,
+  toolMap: Map<string, ToolDefinition<any>>,
+): Promise<{ output: string; isError: boolean }> {
+  const tool = toolMap.get(call.name);
+  if (!tool) {
+    return {
+      output: `Error: Unknown tool "${call.name}".`,
+      isError: true,
+    };
+  }
+
+  const parsed = tool.inputSchema.safeParse(call.input);
+  if (!parsed.success) {
+    return {
+      output: `Error: Invalid arguments for "${call.name}": ${parsed.error.message}`,
+      isError: true,
+    };
+  }
+
+  try {
+    const output = await tool.execute(parsed.data);
+    return { output, isError: false };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return {
+      output: `Error executing "${call.name}": ${message}`,
+      isError: true,
+    };
+  }
+}
+
+/**
+ * The core, provider-agnostic agent loop.
+ *
+ * Notice what this file does NOT know:
+ *   - No SDK imports (@anthropic-ai/sdk or openai)
+ *   - No wire message formats or cache_control syntax
+ *   - No stdin/stdout or UI code
+ *
+ * Keeping `messages` append-only and `tools`/`system` stable is the universal
+ * foundation that lets every provider's prompt cache hit across iterations.
+ */
+export async function* runAgentLoop(
+  options: AgentLoopOptions,
+): AsyncGenerator<LoopEvent, void, void> {
+  const {
+    provider,
+    model,
+    system,
+    messages,
+    tools,
+    maxTokens = DEFAULT_MAX_TOKENS,
+    maxIterations = DEFAULT_MAX_ITERATIONS,
+    promptCaching = true,
+  } = options;
+
+  const toolMap = new Map(tools.map((tool) => [tool.name, tool]));
+
+  for (let iteration = 1; iteration <= maxIterations; iteration++) {
+    yield { type: "iteration_start", iteration };
+
+    let assistantMessage: Extract<Message, { role: "assistant" }> | undefined;
+    let stopReason: StopReason = "end_turn";
+    let usage: TokenUsage = {
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+    };
+
+    // 1. Stream one turn through the active provider adapter.
+    for await (const event of provider.streamTurn({
+      model,
+      system,
+      messages,
+      tools,
+      maxTokens,
+      promptCaching,
+    })) {
+      if (event.type === "text_delta") {
+        yield { type: "text_delta", text: event.text };
+      } else if (event.type === "response_complete") {
+        assistantMessage = event.assistantMessage;
+        stopReason = event.stopReason;
+        usage = event.usage;
+      }
+    }
+
+    if (!assistantMessage) {
+      throw new Error(
+        `Provider "${provider.id}" ended stream without emitting response_complete.`,
+      );
+    }
+
+    // 2. Append the assistant turn (append-only preserves prompt-cache prefix).
+    messages.push(assistantMessage);
+
+    yield {
+      type: "turn_end",
+      stopReason,
+      usage,
+    };
+
+    // 3. Stop when the model has no tool calls to run.
+    if (stopReason !== "tool_use" || assistantMessage.toolCalls.length === 0) {
+      return;
+    }
+
+    // 4. Execute every requested tool call and collect canonical ToolResults.
+    const results: ToolResult[] = [];
+
+    for (const call of assistantMessage.toolCalls) {
+      yield {
+        type: "tool_start",
+        id: call.id,
+        name: call.name,
+        input: call.input,
+      };
+
+      const { output, isError } = await executeToolCall(call, toolMap);
+
+      yield {
+        type: "tool_end",
+        id: call.id,
+        name: call.name,
+        output,
+        isError,
+      };
+
+      results.push({
+        toolCallId: call.id,
+        name: call.name,
+        output,
+        isError,
+      });
+    }
+
+    // 5. Append tool results and continue the loop.
+    messages.push({
+      role: "tool_results",
+      results,
+    });
+  }
+
+  yield { type: "max_iterations", iterations: maxIterations };
+}

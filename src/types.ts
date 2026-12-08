@@ -1,0 +1,118 @@
+import type { z } from "zod";
+
+/**
+ * A single capability the model can invoke.
+ * Arguments are validated with Zod before `execute` runs.
+ */
+export interface ToolDefinition<TInput = unknown> {
+  name: string;
+  description: string;
+  inputSchema: z.ZodType<TInput>;
+  execute: (input: TInput) => Promise<string> | string;
+}
+
+export interface ToolCall {
+  id: string;
+  name: string;
+  input: unknown;
+}
+
+export interface ToolResult {
+  toolCallId: string;
+  name: string;
+  output: string;
+  isError: boolean;
+}
+
+/**
+ * Canonical, provider-neutral conversation message format.
+ * Storing history in our own schema lets the user switch providers or models
+ * mid-conversation without losing context.
+ */
+export type Message =
+  | { role: "user"; content: string }
+  | {
+      role: "assistant";
+      text: string;
+      toolCalls: ToolCall[];
+      /** Optional opaque bag for provider-specific extras (e.g., thinking blocks). */
+      providerMeta?: Record<string, unknown>;
+    }
+  | { role: "tool_results"; results: ToolResult[] };
+
+export interface TokenUsage {
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+}
+
+export type StopReason = "end_turn" | "tool_use" | "max_tokens" | "other";
+
+export interface ModelTurnRequest {
+  model: string;
+  system: string;
+  messages: Message[];
+  tools: ToolDefinition<any>[];
+  maxTokens: number;
+  /** Ask the provider adapter to apply its native prompt-caching strategy. */
+  promptCaching: boolean;
+}
+
+export type ProviderStreamEvent =
+  | { type: "text_delta"; text: string }
+  | {
+      type: "response_complete";
+      assistantMessage: Extract<Message, { role: "assistant" }>;
+      stopReason: StopReason;
+      usage: TokenUsage;
+    };
+
+/**
+ * Narrow port between the core loop and any LLM wire protocol.
+ * Adapters translate canonical Messages/Tools <-> provider wire format
+ * and encapsulate provider-specific prompt caching.
+ */
+export interface LLMProvider {
+  readonly id: string;
+  streamTurn(
+    request: ModelTurnRequest,
+  ): AsyncGenerator<ProviderStreamEvent, void, void>;
+  /** Optional model discovery (e.g. GET /v1/models on oMLX / OpenRouter / OpenAI / Anthropic). */
+  listModels?: () => Promise<string[]>;
+}
+
+/**
+ * Events yielded by `runAgentLoop`.
+ * Keeping the core loop event-driven decouples it from any UI
+ * (plain terminal REPL today, TUI or desktop app later).
+ */
+export type LoopEvent =
+  | { type: "iteration_start"; iteration: number }
+  | { type: "text_delta"; text: string }
+  | { type: "tool_start"; id: string; name: string; input: unknown }
+  | {
+      type: "tool_end";
+      id: string;
+      name: string;
+      output: string;
+      isError: boolean;
+    }
+  | {
+      type: "turn_end";
+      stopReason: StopReason;
+      usage: TokenUsage;
+    }
+  | { type: "max_iterations"; iterations: number };
+
+export interface AgentLoopOptions {
+  provider: LLMProvider;
+  model: string;
+  system: string;
+  /** Append-only conversation history. Mutated in place as turns complete. */
+  messages: Message[];
+  tools: ToolDefinition<any>[];
+  maxTokens?: number;
+  maxIterations?: number;
+  promptCaching?: boolean;
+}
