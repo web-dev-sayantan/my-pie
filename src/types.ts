@@ -2,6 +2,21 @@ import type { z } from "zod";
 import type { AutoCompactConfig, ContextTracker } from "./context.js";
 
 /**
+ * Runtime execution context passed to every tool invocation.
+ * Keeping `cwd`, `signal`, and `sessionId` on a context object lets tools stay
+ * stateless across parallel sessions, cancel child processes cleanly on abort,
+ * and support cross-client approval gates later without changing signatures.
+ */
+export interface ToolContext {
+  /** Per-session working directory / filesystem sandbox root. */
+  cwd: string;
+  /** Optional abort signal propagated from the active turn. */
+  signal?: AbortSignal;
+  /** Optional session identifier when running inside an AgentSession. */
+  sessionId?: string;
+}
+
+/**
  * A single capability the model can invoke.
  * Arguments are validated with Zod before `execute` runs.
  */
@@ -9,7 +24,7 @@ export interface ToolDefinition<TInput = unknown> {
   name: string;
   description: string;
   inputSchema: z.ZodType<TInput>;
-  execute: (input: TInput) => Promise<string> | string;
+  execute: (input: TInput, ctx: ToolContext) => Promise<string> | string;
 }
 
 export interface ToolCall {
@@ -144,4 +159,8 @@ export interface AgentLoopOptions {
   contextTracker?: ContextTracker;
   /** Enable automatic high-water-mark compaction before model turns. */
   autoCompact?: AutoCompactConfig | false;
+  /** Working directory passed to tools via `ToolContext.cwd` (defaults to `process.cwd()`). */
+  cwd?: string;
+  /** Optional session identifier passed to tools via `ToolContext.sessionId`. */
+  sessionId?: string;
 }

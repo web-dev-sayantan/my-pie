@@ -1,0 +1,1073 @@
+import crypto from "node:crypto";
+import path from "node:path";
+import {
+  ContextTracker,
+  DEFAULT_COMPACT_THRESHOLD,
+  compactMessages,
+  resolveContextWindow,
+  type CompactionResult,
+  type ContextBreakdown,
+} from "./context.js";
+import { runAgentLoop } from "./loop.js";
+import { createProviderById } from "./providers/registry.js";
+import type {
+  MidTurnSessionEventPayload,
+  PersistedSession,
+  SessionEvent,
+  SessionRecord,
+  SessionStateSnapshot,
+  SessionStatus,
+  SessionStore,
+  StoredSessionEvent,
+} from "./store.js";
+import { createDefaultToolRegistry } from "./tool-registry.js";
+import type { LLMProvider, Message, ToolDefinition } from "./types.js";
+
+export const DEFAULT_BASE_SYSTEM_PROMPT = [
+  "You are a concise, helpful coding assistant running inside a minimal first-principles agent harness.",
+  "Use the available tools when you need to inspect or edit files in the workspace rather than guessing.",
+].join(" ");
+
+export const DEFAULT_SESSION_TITLE = "New session";
+
+export type SessionEventListener = (event: SessionEvent) => void;
+
+export type TurnOutcome =
+  | { ok: true; turnId: string }
+  | {
+      ok: false;
+      turnId: string;
+      error: string;
+      aborted: boolean;
+      timedOut: boolean;
+    };
+
+export interface ToolsetBundle {
+  tools: ToolDefinition<any>[];
+  deferredHint: string;
+}
+
+export interface AgentSessionRuntimeConfig {
+  store: SessionStore;
+  provider: LLMProvider;
+  toolset: ToolsetBundle;
+  baseSystemPrompt: string;
+  turnTimeoutMs?: number;
+  compactThreshold?: number;
+}
+
+function generateId(prefix: string): string {
+  return `${prefix}_${crypto.randomBytes(6).toString("hex")}`;
+}
+
+function deriveTitleFromPrompt(content: string): string {
+  const firstLine = content.trim().split(/\r?\n/)[0] ?? "";
+  const collapsed = firstLine.replace(/\s+/g, " ").trim();
+  if (!collapsed) return DEFAULT_SESSION_TITLE;
+  return collapsed.length > 60 ? `${collapsed.slice(0, 57)}...` : collapsed;
+}
+
+function isAbortError(err: unknown): boolean {
+  return (
+    err instanceof Error &&
+    (err.name === "AbortError" || err.name === "APIUserAbortError")
+  );
+}
+
+function isTimeoutError(err: unknown): boolean {
+  return err instanceof Error && err.name === "TimeoutError";
+}
+
+/**
+ * Headless runtime for a single persistent conversation thread.
+ *
+ * `AgentSession` owns:
+ *   - Per-thread identity (`id`, `cwd`) and model/provider configuration
+ *   - Conversation `messages` + `ContextTracker` state
+ *   - Single-flight turn execution with atomic rollback on error/cancel/timeout
+ *   - Durable persistence via `SessionStore` (checkpoint + monotonic event log)
+ *   - Multi-consumer pub/sub fan-out with race-free `afterSeq` replay
+ *
+ * Notice what this file does NOT know:
+ *   - No readline, terminal, chalk, HTTP, or UI code
+ *   - CLI, web, and desktop clients are all just subscribers + command callers
+ */
+export class AgentSession {
+  readonly id: string;
+  readonly cwd: string;
+  readonly createdAt: string;
+
+  private readonly store: SessionStore;
+  private readonly tools: ToolDefinition<any>[];
+  private readonly systemPrompt: string;
+  private readonly turnTimeoutMs?: number;
+  private readonly compactThreshold: number;
+  private readonly subscribers = new Set<SessionEventListener>();
+
+  private provider: LLMProvider;
+  private model: string;
+  private title: string;
+  private promptCaching: boolean;
+  private contextWindowOverride: number | null;
+  private status: SessionStatus;
+  private lastSeq: number;
+  private updatedAt: string;
+
+  private readonly messages: Message[];
+  private readonly contextTracker: ContextTracker;
+  private activeTurnController: AbortController | null = null;
+  private activeRunToken: symbol | null = null;
+  private activeRunPromise: Promise<unknown> | null = null;
+  private closing = false;
+
+  constructor(
+    persisted: PersistedSession,
+    config: AgentSessionRuntimeConfig,
+  ) {
+    this.id = persisted.record.id;
+    this.cwd = persisted.record.cwd;
+    this.createdAt = persisted.record.createdAt;
+    this.store = config.store;
+    this.provider = config.provider;
+    this.model = persisted.record.model;
+    this.title = persisted.record.title;
+    this.promptCaching = persisted.record.promptCaching;
+    this.contextWindowOverride = persisted.record.contextWindowOverride;
+    this.status = persisted.record.status;
+    this.lastSeq = persisted.record.lastSeq;
+    this.updatedAt = persisted.record.updatedAt;
+    this.tools = config.toolset.tools;
+    this.systemPrompt = config.toolset.deferredHint
+      ? `${config.baseSystemPrompt}\n\n${config.toolset.deferredHint}`
+      : config.baseSystemPrompt;
+    this.turnTimeoutMs = config.turnTimeoutMs;
+    this.compactThreshold = config.compactThreshold ?? DEFAULT_COMPACT_THRESHOLD;
+
+    this.messages = structuredClone(persisted.state.messages);
+    const limit = resolveContextWindow(
+      this.provider.id,
+      this.model,
+      this.contextWindowOverride ?? undefined,
+    );
+    this.contextTracker = new ContextTracker(limit);
+    this.contextTracker.restoreState(persisted.state.contextTracker);
+  }
+
+  get exposedToolCount(): number {
+    return this.tools.length;
+  }
+
+  get contextLimit(): number {
+    return this.contextTracker.limit;
+  }
+
+  get compactionThreshold(): number {
+    return this.compactThreshold;
+  }
+
+  get isRunning(): boolean {
+    return this.status === "running";
+  }
+
+  getRecord(): SessionRecord {
+    return {
+      id: this.id,
+      title: this.title,
+      cwd: this.cwd,
+      providerId: this.provider.id,
+      model: this.model,
+      promptCaching: this.promptCaching,
+      contextWindowOverride: this.contextWindowOverride,
+      status: this.status,
+      messageCount: this.messages.length,
+      lastSeq: this.lastSeq,
+      createdAt: this.createdAt,
+      updatedAt: this.updatedAt,
+    };
+  }
+
+  getMessages(): Message[] {
+    return structuredClone(this.messages);
+  }
+
+  getContextBreakdown(): ContextBreakdown {
+    return this.contextTracker.breakdown({
+      system: this.systemPrompt,
+      tools: this.tools,
+      messages: this.messages,
+    });
+  }
+
+  getEvents(options?: { afterSeq?: number; limit?: number }): StoredSessionEvent[] {
+    return this.store.getEvents(this.id, options);
+  }
+
+  /**
+   * Attach a live listener to this session's event stream.
+   *
+   * When `afterSeq` is provided, every persisted event with `seq > afterSeq`
+   * is synchronously replayed to `listener` before live subscription begins.
+   * Because `SessionStore` is synchronous, there is zero race window where
+   * events can be missed or duplicated between replay and live delivery.
+   */
+  subscribe(
+    listener: SessionEventListener,
+    options?: { afterSeq?: number },
+  ): () => void {
+    if (options?.afterSeq !== undefined) {
+      const backlog = this.store.getEvents(this.id, {
+        afterSeq: options.afterSeq,
+      });
+      for (const event of backlog) {
+        this.deliver(listener, event);
+      }
+    }
+
+    this.subscribers.add(listener);
+    return () => {
+      this.subscribers.delete(listener);
+    };
+  }
+
+  /** Abort the currently running turn or compaction, if any. */
+  cancel(): boolean {
+    if (!this.activeTurnController) return false;
+    this.activeTurnController.abort(new Error("Cancelled by user"));
+    return true;
+  }
+
+  /** Wait for any active turn or compaction to finish committing or rolling back. */
+  async waitForIdle(): Promise<void> {
+    const pending = this.activeRunPromise;
+    if (!pending) return;
+    await pending.catch(() => undefined);
+  }
+
+  /** Prevent new runs from starting and cancel any active run during shutdown. */
+  beginClose(): void {
+    this.closing = true;
+    this.cancel();
+  }
+
+  async listModels(): Promise<string[] | null> {
+    if (!this.provider.listModels) return null;
+    return this.provider.listModels();
+  }
+
+  setTitle(nextTitle: string): SessionRecord {
+    this.assertNotClosing();
+    const cleaned = nextTitle.trim();
+    if (!cleaned) {
+      throw new Error("Session title cannot be empty.");
+    }
+    const { record, event } = this.store.commitCheckpoint(
+      this.id,
+      { title: cleaned },
+      {
+        type: "session_updated",
+        action: "title_changed",
+        detail: `Renamed session → "${cleaned}"`,
+      },
+    );
+    this.title = cleaned;
+    this.syncRecordMeta(record);
+    if (event) this.emitEvent(event);
+    return this.getRecord();
+  }
+
+  setPromptCaching(enabled: boolean): SessionRecord {
+    this.assertNotClosing();
+    this.assertIdle();
+    const { record, event } = this.store.commitCheckpoint(
+      this.id,
+      { promptCaching: enabled },
+      {
+        type: "session_updated",
+        action: "cache_changed",
+        detail: `Prompt caching: ${enabled ? "on" : "off"}`,
+      },
+    );
+    this.promptCaching = enabled;
+    this.syncRecordMeta(record);
+    if (event) this.emitEvent(event);
+    return this.getRecord();
+  }
+
+  setContextWindow(limitTokens: number): SessionRecord {
+    this.assertNotClosing();
+    this.assertIdle();
+    if (!Number.isFinite(limitTokens) || limitTokens < 1024) {
+      throw new Error("Context window must be a number >= 1024.");
+    }
+    const normalized = Math.floor(limitTokens);
+    const prevOverride = this.contextWindowOverride;
+    const prevTracker = this.contextTracker.snapshotState();
+    this.contextWindowOverride = normalized;
+    this.contextTracker.setLimit(normalized);
+    try {
+      const { record, event } = this.store.commitCheckpoint(
+        this.id,
+        {
+          contextWindowOverride: this.contextWindowOverride,
+          state: this.snapshotState(),
+        },
+        {
+          type: "session_updated",
+          action: "context_window_changed",
+          detail: `Context window set to ${normalized} tokens`,
+        },
+      );
+      this.syncRecordMeta(record);
+      if (event) this.emitEvent(event);
+      return this.getRecord();
+    } catch (err) {
+      this.contextWindowOverride = prevOverride;
+      this.contextTracker.restoreState(prevTracker);
+      throw err;
+    }
+  }
+
+  setModel(nextModel: string): SessionRecord {
+    this.assertNotClosing();
+    this.assertIdle();
+    const cleaned = nextModel.trim();
+    if (!cleaned) {
+      throw new Error("Model name cannot be empty.");
+    }
+    const prevModel = this.model;
+    const prevTracker = this.contextTracker.snapshotState();
+    this.model = cleaned;
+    this.contextTracker.setLimit(
+      resolveContextWindow(
+        this.provider.id,
+        this.model,
+        this.contextWindowOverride ?? undefined,
+      ),
+    );
+    this.contextTracker.invalidateExact();
+    try {
+      const { record, event } = this.store.commitCheckpoint(
+        this.id,
+        {
+          model: this.model,
+          state: this.snapshotState(),
+        },
+        {
+          type: "session_updated",
+          action: "model_changed",
+          detail: `Switched model → ${this.provider.id}:${this.model}`,
+        },
+      );
+      this.syncRecordMeta(record);
+      if (event) this.emitEvent(event);
+      return this.getRecord();
+    } catch (err) {
+      this.model = prevModel;
+      this.contextTracker.restoreState(prevTracker);
+      throw err;
+    }
+  }
+
+  setProvider(nextProvider: LLMProvider, nextModel: string): SessionRecord {
+    this.assertNotClosing();
+    this.assertIdle();
+    const prevProvider = this.provider;
+    const prevModel = this.model;
+    const prevTracker = this.contextTracker.snapshotState();
+    this.provider = nextProvider;
+    this.model = nextModel;
+    this.contextTracker.setLimit(
+      resolveContextWindow(
+        this.provider.id,
+        this.model,
+        this.contextWindowOverride ?? undefined,
+      ),
+    );
+    this.contextTracker.invalidateExact();
+    try {
+      const { record, event } = this.store.commitCheckpoint(
+        this.id,
+        {
+          providerId: this.provider.id,
+          model: this.model,
+          state: this.snapshotState(),
+        },
+        {
+          type: "session_updated",
+          action: "provider_changed",
+          detail: `Switched → ${this.provider.id}:${this.model} (kept ${this.messages.length} history messages)`,
+        },
+      );
+      this.syncRecordMeta(record);
+      if (event) this.emitEvent(event);
+      return this.getRecord();
+    } catch (err) {
+      this.provider = prevProvider;
+      this.model = prevModel;
+      this.contextTracker.restoreState(prevTracker);
+      throw err;
+    }
+  }
+
+  clear(): SessionRecord {
+    this.assertNotClosing();
+    this.assertIdle();
+    const prevMessages = structuredClone(this.messages);
+    const prevTracker = this.contextTracker.snapshotState();
+    this.messages.length = 0;
+    this.contextTracker.resetSession();
+    try {
+      const { record, event } = this.store.commitCheckpoint(
+        this.id,
+        { state: this.snapshotState() },
+        {
+          type: "session_updated",
+          action: "cleared",
+          detail: "Conversation cleared.",
+        },
+      );
+      this.syncRecordMeta(record);
+      if (event) this.emitEvent(event);
+      return this.getRecord();
+    } catch (err) {
+      this.messages.splice(0, this.messages.length, ...prevMessages);
+      this.contextTracker.restoreState(prevTracker);
+      throw err;
+    }
+  }
+
+  restoreLastCompaction(): { restored: boolean; messageCount: number } {
+    this.assertNotClosing();
+    this.assertIdle();
+    const prevMessages = structuredClone(this.messages);
+    const prevTracker = this.contextTracker.snapshotState();
+    const restored = this.contextTracker.restoreLastCompaction();
+    if (!restored) {
+      return { restored: false, messageCount: this.messages.length };
+    }
+    this.messages.splice(0, this.messages.length, ...restored);
+    try {
+      const { record, event } = this.store.commitCheckpoint(
+        this.id,
+        { state: this.snapshotState() },
+        {
+          type: "session_updated",
+          action: "restored",
+          detail: `Restored pre-compaction history (${this.messages.length} messages).`,
+        },
+      );
+      this.syncRecordMeta(record);
+      if (event) this.emitEvent(event);
+      return { restored: true, messageCount: this.messages.length };
+    } catch (err) {
+      this.messages.splice(0, this.messages.length, ...prevMessages);
+      this.contextTracker.restoreState(prevTracker);
+      throw err;
+    }
+  }
+
+  compact(options: {
+    forceSummarize?: boolean;
+    focus?: string;
+    keepRecentToolMessages?: number;
+  } = {}): Promise<CompactionResult> {
+    const runToken = Symbol("compact");
+    const promise = this.executeCompact(runToken, options);
+    if (this.activeRunToken === runToken) {
+      this.activeRunPromise = promise;
+    }
+    return promise;
+  }
+
+  private async executeCompact(
+    runToken: symbol,
+    options: {
+      forceSummarize?: boolean;
+      focus?: string;
+      keepRecentToolMessages?: number;
+    },
+  ): Promise<CompactionResult> {
+    this.assertNotClosing();
+    this.assertIdle();
+
+    const controller = new AbortController();
+    const preMessages = structuredClone(this.messages);
+    const preTrackerState = this.contextTracker.snapshotState();
+    let runClaimed = false;
+
+    try {
+      const { record: startRecord } = this.store.beginRun(this.id, {
+        turnId: null,
+      });
+      runClaimed = true;
+      this.activeTurnController = controller;
+      this.activeRunToken = runToken;
+      this.status = "running";
+      this.syncRecordMeta(startRecord);
+
+      const result = await compactMessages({
+        provider: this.provider,
+        model: this.model,
+        system: this.systemPrompt,
+        tools: this.tools,
+        messages: this.messages,
+        limitTokens: this.contextTracker.limit,
+        keepRecentToolMessages: options.keepRecentToolMessages ?? 0,
+        forceSummarize: options.forceSummarize,
+        focus: options.focus,
+        signal: controller.signal,
+      });
+
+      if (controller.signal.aborted) {
+        throw (
+          controller.signal.reason ??
+          new DOMException("Compaction cancelled by user", "AbortError")
+        );
+      }
+
+      if (result.changed) {
+        this.contextTracker.recordCompaction(this.messages, result);
+        this.messages.splice(0, this.messages.length, ...result.messages);
+        const { record: doneRecord, event: compactionEvent } =
+          this.store.commitCheckpoint(
+            this.id,
+            {
+              status: "idle",
+              state: this.snapshotState(),
+            },
+            {
+              type: "compaction",
+              stage: result.stage,
+              beforeTokens: result.beforeTokens,
+              afterTokens: result.afterTokens,
+              clearedToolResults: result.clearedToolResults,
+              summarizedMessages: result.summarizedMessages,
+            },
+          );
+        this.status = "idle";
+        this.clearActiveRun(runToken, controller);
+        this.syncRecordMeta(doneRecord);
+        if (compactionEvent) this.emitEvent(compactionEvent);
+      } else {
+        const { record: doneRecord } = this.store.commitCheckpoint(this.id, {
+          status: "idle",
+        });
+        this.status = "idle";
+        this.clearActiveRun(runToken, controller);
+        this.syncRecordMeta(doneRecord);
+      }
+
+      return result;
+    } catch (err) {
+      this.messages.splice(0, this.messages.length, ...preMessages);
+      this.contextTracker.restoreState(preTrackerState);
+      this.status = "idle";
+      this.clearActiveRun(runToken, controller);
+      if (runClaimed) {
+        const { record: rollbackRecord } = this.store.commitCheckpoint(
+          this.id,
+          { status: "idle" },
+        );
+        this.syncRecordMeta(rollbackRecord);
+      }
+      throw err;
+    } finally {
+      this.clearActiveRun(runToken, controller);
+    }
+  }
+
+  /**
+   * Run one full agent turn on this session.
+   *
+   * - Single-flight per session: throws if a turn is already active (in-process or across processes).
+   * - Atomic rollback: if the turn errors, times out, or is cancelled, both
+   *   `messages` and `ContextTracker` state roll back to the pre-turn checkpoint.
+   * - Durable event log: every committed event is persisted with a monotonic
+   *   `seq`; `text_delta` streams ephemerally (`seq: null`) to live subscribers.
+   */
+  sendMessage(content: string): Promise<TurnOutcome> {
+    const runToken = Symbol("turn");
+    const promise = this.executeTurn(runToken, content);
+    if (this.activeRunToken === runToken) {
+      this.activeRunPromise = promise;
+    }
+    return promise;
+  }
+
+  private async executeTurn(
+    runToken: symbol,
+    content: string,
+  ): Promise<TurnOutcome> {
+    this.assertNotClosing();
+    this.assertIdle();
+    const userText = content.trim();
+    if (!userText) {
+      throw new Error("Message content cannot be empty.");
+    }
+
+    const turnId = generateId("turn");
+    const preTurnMessages = structuredClone(this.messages);
+    const preTurnTrackerState = this.contextTracker.snapshotState();
+    const preTurnTitle = this.title;
+    let autoDerivedTitle: string | null = null;
+
+    const controller = new AbortController();
+    let runClaimed = false;
+
+    try {
+      // Atomically claim `status = 'running'` + `owner_pid` + `active_turn_id`
+      // and append `user_message` WITHOUT overwriting `state_json` or tentative
+      // auto-derived title so crash recovery cleanly restores pre-turn state.
+      const { record: startRecord, event: userMsgEvent } = this.store.beginRun(
+        this.id,
+        {
+          turnId,
+          event: {
+            type: "user_message",
+            turnId,
+            content: userText,
+          },
+        },
+      );
+      runClaimed = true;
+      this.activeTurnController = controller;
+      this.activeRunToken = runToken;
+      this.status = "running";
+
+      if (this.title === DEFAULT_SESSION_TITLE) {
+        autoDerivedTitle = deriveTitleFromPrompt(userText);
+        this.title = autoDerivedTitle;
+      }
+      this.messages.push({ role: "user", content: userText });
+
+      this.syncRecordMeta(startRecord);
+      if (userMsgEvent) this.emitEvent(userMsgEvent);
+
+      for await (const event of runAgentLoop({
+        provider: this.provider,
+        model: this.model,
+        system: this.systemPrompt,
+        messages: this.messages,
+        tools: this.tools,
+        promptCaching: this.promptCaching,
+        signal: controller.signal,
+        turnTimeoutMs: this.turnTimeoutMs,
+        contextTracker: this.contextTracker,
+        autoCompact: { thresholdRatio: this.compactThreshold },
+        cwd: this.cwd,
+        sessionId: this.id,
+      })) {
+        if (event.type === "text_delta") {
+          this.emitEphemeral({
+            type: "text_delta",
+            turnId,
+            text: event.text,
+            seq: null,
+            sessionId: this.id,
+            createdAt: new Date().toISOString(),
+          });
+          continue;
+        }
+
+        if (event.type === "turn_end") {
+          const lastMsg = this.messages.at(-1);
+          if (lastMsg?.role === "assistant") {
+            this.persistAndEmit({
+              type: "assistant_message",
+              turnId,
+              message: structuredClone(lastMsg),
+            });
+          }
+          this.persistAndEmit({
+            type: "turn_end",
+            turnId,
+            stopReason: event.stopReason,
+            usage: event.usage,
+            ...(event.context ? { context: event.context } : {}),
+          });
+          continue;
+        }
+
+        this.persistAndEmit({
+          ...event,
+          turnId,
+        });
+      }
+
+      // Honour any late cancellation (e.g. triggered during `turn_end` delivery)
+      // before committing the turn checkpoint.
+      if (controller.signal.aborted) {
+        throw (
+          controller.signal.reason ??
+          new DOMException("Turn cancelled by user", "AbortError")
+        );
+      }
+
+      const { record: doneRecord, event: completedEvent } =
+        this.store.commitCheckpoint(
+          this.id,
+          {
+            status: "idle",
+            title: this.title,
+            state: this.snapshotState(),
+          },
+          { type: "turn_completed", turnId },
+        );
+
+      this.status = "idle";
+      this.clearActiveRun(runToken, controller);
+      this.syncRecordMeta(doneRecord);
+      if (completedEvent) this.emitEvent(completedEvent);
+      return { ok: true, turnId };
+    } catch (err) {
+      // Atomic rollback of in-memory state + checkpoint restoration
+      this.messages.splice(0, this.messages.length, ...preTurnMessages);
+      this.contextTracker.restoreState(preTurnTrackerState);
+      if (autoDerivedTitle !== null && this.title === autoDerivedTitle) {
+        this.title = preTurnTitle;
+      }
+      this.status = "idle";
+      this.clearActiveRun(runToken, controller);
+
+      if (!runClaimed) {
+        throw err;
+      }
+
+      const aborted = controller.signal.aborted || isAbortError(err);
+      const timedOut = isTimeoutError(err);
+      const errorMessage = aborted
+        ? "Turn cancelled by user."
+        : timedOut
+          ? err instanceof Error
+            ? err.message
+            : "Model turn timed out."
+          : err instanceof Error
+            ? err.message
+            : String(err);
+
+      const { record: rollbackRecord, event: failedEvent } =
+        this.store.commitCheckpoint(
+          this.id,
+          {
+            status: "idle",
+            title: this.title,
+            state: this.snapshotState(),
+          },
+          {
+            type: "turn_failed",
+            turnId,
+            error: errorMessage,
+            aborted,
+            rolledBack: true,
+          },
+        );
+
+      this.syncRecordMeta(rollbackRecord);
+      if (failedEvent) this.emitEvent(failedEvent);
+
+      return {
+        ok: false,
+        turnId,
+        error: errorMessage,
+        aborted,
+        timedOut,
+      };
+    } finally {
+      this.clearActiveRun(runToken, controller);
+    }
+  }
+
+  private clearActiveRun(runToken: symbol, controller: AbortController): void {
+    if (this.activeTurnController === controller) {
+      this.activeTurnController = null;
+    }
+    if (this.activeRunToken === runToken) {
+      this.activeRunToken = null;
+      this.activeRunPromise = null;
+    }
+  }
+
+  private assertNotClosing(): void {
+    if (this.closing) {
+      throw new Error(`Session "${this.id}" is closing.`);
+    }
+  }
+
+  private assertIdle(): void {
+    if (this.status === "running") {
+      throw new Error(
+        `Session "${this.id}" is already running a turn. Cancel or wait for it to finish.`,
+      );
+    }
+  }
+
+  private snapshotState(): SessionStateSnapshot {
+    return {
+      messages: structuredClone(this.messages),
+      contextTracker: this.contextTracker.snapshotState(),
+    };
+  }
+
+  private syncRecordMeta(record: SessionRecord): void {
+    this.lastSeq = record.lastSeq;
+    this.updatedAt = record.updatedAt;
+  }
+
+  private persistAndEmit(
+    payload: MidTurnSessionEventPayload,
+  ): StoredSessionEvent {
+    const stored = this.store.appendEvent(this.id, payload);
+    this.lastSeq = stored.seq;
+    this.updatedAt = stored.createdAt;
+    this.emitEvent(stored);
+    return stored;
+  }
+
+  private emitEvent(event: SessionEvent): void {
+    for (const listener of this.subscribers) {
+      this.deliver(listener, event);
+    }
+  }
+
+  private emitEphemeral(event: SessionEvent): void {
+    this.emitEvent(event);
+  }
+
+  private deliver(listener: SessionEventListener, event: SessionEvent): void {
+    try {
+      listener(event);
+    } catch {
+      // Isolate buggy UI/SSE subscribers so one bad listener never breaks the loop.
+    }
+  }
+}
+
+export interface SessionManagerOptions {
+  store: SessionStore;
+  /** Resolve an `LLMProvider` instance when hydrating a persisted session. */
+  resolveProvider?: (providerId: string) => LLMProvider;
+  /** Build the toolset for a session's working directory. */
+  createTools?: (cwd: string) => ToolsetBundle;
+  baseSystemPrompt?: string;
+  defaultTurnTimeoutMs?: number;
+  defaultCompactThreshold?: number;
+  defaultContextWindowOverride?: number;
+  env?: NodeJS.ProcessEnv;
+}
+
+export interface CreateSessionOptions {
+  provider?: LLMProvider;
+  providerId?: string;
+  model: string;
+  cwd?: string;
+  title?: string;
+  promptCaching?: boolean;
+  contextWindowOverride?: number | null;
+}
+
+function defaultToolsetFactory(cwd: string): ToolsetBundle {
+  const registry = createDefaultToolRegistry(cwd);
+  return {
+    tools: registry.toLoopTools(),
+    deferredHint: registry.deferredSummary(),
+  };
+}
+
+/**
+ * Multi-thread coordinator sitting above `AgentSession` and `SessionStore`.
+ *
+ * Manages:
+ *   - Crash recovery on startup (`recoverInterruptedSessions`)
+ *   - Live in-memory session cache (so multiple clients attaching to the same
+ *     session ID share the exact same live `AgentSession` instance)
+ *   - Parallel thread creation, lookup (full ID or unique prefix), listing,
+ *     deletion, and clean shutdown
+ */
+export class SessionManager {
+  readonly store: SessionStore;
+  readonly recoveredInterruptedCount: number;
+
+  private readonly resolveProviderFn: (providerId: string) => LLMProvider;
+  private readonly createToolsFn: (cwd: string) => ToolsetBundle;
+  private readonly baseSystemPrompt: string;
+  private readonly defaultTurnTimeoutMs?: number;
+  private readonly defaultCompactThreshold: number;
+  private readonly defaultContextWindowOverride?: number;
+  private readonly liveSessions = new Map<string, AgentSession>();
+
+  constructor(options: SessionManagerOptions) {
+    this.store = options.store;
+    const env = options.env ?? process.env;
+    this.resolveProviderFn =
+      options.resolveProvider ??
+      ((providerId) => createProviderById(providerId, env).provider);
+    this.createToolsFn = options.createTools ?? defaultToolsetFactory;
+    this.baseSystemPrompt =
+      options.baseSystemPrompt ?? DEFAULT_BASE_SYSTEM_PROMPT;
+    this.defaultTurnTimeoutMs = options.defaultTurnTimeoutMs;
+    this.defaultCompactThreshold =
+      options.defaultCompactThreshold ?? DEFAULT_COMPACT_THRESHOLD;
+    this.defaultContextWindowOverride = options.defaultContextWindowOverride;
+
+    this.recoveredInterruptedCount = this.store.recoverInterruptedSessions();
+  }
+
+  createSession(options: CreateSessionOptions): AgentSession {
+    const provider =
+      options.provider ??
+      (options.providerId
+        ? this.resolveProviderFn(options.providerId)
+        : undefined);
+    if (!provider) {
+      throw new Error(
+        "createSession requires either `provider` or `providerId`.",
+      );
+    }
+
+    const id = generateId("ses");
+    const cwd = path.resolve(options.cwd ?? process.cwd());
+    const contextWindowOverride =
+      options.contextWindowOverride !== undefined
+        ? options.contextWindowOverride
+        : (this.defaultContextWindowOverride ?? null);
+    const initialTracker = new ContextTracker(
+      resolveContextWindow(
+        provider.id,
+        options.model,
+        contextWindowOverride ?? undefined,
+      ),
+    );
+    const initialState: SessionStateSnapshot = {
+      messages: [],
+      contextTracker: initialTracker.snapshotState(),
+    };
+
+    const record = this.store.createSession({
+      id,
+      title: options.title?.trim() || DEFAULT_SESSION_TITLE,
+      cwd,
+      providerId: provider.id,
+      model: options.model,
+      promptCaching: options.promptCaching ?? true,
+      contextWindowOverride,
+      state: initialState,
+    });
+
+    const session = this.instantiateSession({ record, state: initialState }, provider);
+    this.liveSessions.set(id, session);
+    return session;
+  }
+
+  /**
+   * Resolve a full session ID or unique prefix (e.g. `ses_a1b2` or `a1b2`).
+   * Throws if a prefix matches multiple sessions ambiguously.
+   */
+  resolveSessionId(idOrPrefix: string): string | null {
+    const query = idOrPrefix.trim();
+    if (!query) return null;
+
+    if (this.liveSessions.has(query) || this.store.getSession(query)) {
+      return query;
+    }
+
+    const all = this.store.listSessions();
+    const matches = all.filter(
+      (s) =>
+        s.id.startsWith(query) ||
+        (s.id.startsWith("ses_") && s.id.slice(4).startsWith(query)),
+    );
+
+    if (matches.length === 1) {
+      return matches[0]!.id;
+    }
+    if (matches.length > 1) {
+      const preview = matches
+        .slice(0, 5)
+        .map((m) => m.id)
+        .join(", ");
+      throw new Error(
+        `Session prefix "${query}" is ambiguous (${matches.length} matches: ${preview}). Provide more characters.`,
+      );
+    }
+    return null;
+  }
+
+  /**
+   * Load an existing session by exact ID or unique prefix.
+   * Returns the cached live `AgentSession` if already loaded in memory.
+   */
+  getSession(idOrPrefix: string): AgentSession | null {
+    const resolvedId = this.resolveSessionId(idOrPrefix);
+    if (!resolvedId) return null;
+
+    const cached = this.liveSessions.get(resolvedId);
+    if (cached) return cached;
+
+    const persisted = this.store.getSession(resolvedId);
+    if (!persisted) return null;
+
+    const provider = this.resolveProviderFn(persisted.record.providerId);
+    const session = this.instantiateSession(persisted, provider);
+    this.liveSessions.set(resolvedId, session);
+    return session;
+  }
+
+  listSessions(options?: { cwd?: string; limit?: number }): SessionRecord[] {
+    return this.store.listSessions(options);
+  }
+
+  deleteSession(idOrPrefix: string): boolean {
+    const resolvedId = this.resolveSessionId(idOrPrefix);
+    if (!resolvedId) return false;
+
+    const cached = this.liveSessions.get(resolvedId);
+    if (cached?.isRunning) {
+      throw new Error(
+        `Cannot delete running session "${resolvedId}". Cancel it first.`,
+      );
+    }
+
+    this.liveSessions.delete(resolvedId);
+    return this.store.deleteSession(resolvedId);
+  }
+
+  async close(options: { timeoutMs?: number } = {}): Promise<void> {
+    const timeoutMs = options.timeoutMs ?? 5_000;
+    const sessions = [...this.liveSessions.values()];
+    for (const session of sessions) {
+      session.beginClose();
+    }
+
+    const waitAll = Promise.allSettled(sessions.map((s) => s.waitForIdle()));
+    if (timeoutMs > 0) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        waitAll,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, timeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+      if (timer) clearTimeout(timer);
+    } else {
+      await waitAll;
+    }
+
+    this.liveSessions.clear();
+    this.store.close();
+  }
+
+  private instantiateSession(
+    persisted: PersistedSession,
+    provider: LLMProvider,
+  ): AgentSession {
+    return new AgentSession(persisted, {
+      store: this.store,
+      provider,
+      toolset: this.createToolsFn(persisted.record.cwd),
+      baseSystemPrompt: this.baseSystemPrompt,
+      turnTimeoutMs: this.defaultTurnTimeoutMs,
+      compactThreshold: this.defaultCompactThreshold,
+    });
+  }
+}

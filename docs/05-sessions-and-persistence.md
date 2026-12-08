@@ -1,0 +1,97 @@
+# 05 — Headless Sessions, Parallel Threads & Hybrid Persistence
+
+Up through Step 4, the core loop (`src/loop.ts`), providers, hybrid tool registry, and compaction engine were already stateless and composable — **except** that all per-conversation state (`provider`, `model`, `messages`, `ContextTracker`, `AbortController`, and atomic rollback) lived as local variables inside `main()` in `src/index.ts`.
+
+To support **persistent threads that survive restarts**, **multiple threads running in parallel**, and a **local client–server daemon** (Step 6, where a CLI, web UI, or desktop app can attach to the exact same live thread), we need to lift conversation state out of the REPL into a headless session layer backed by a durable store.
+
+## 1. Architecture Overview
+
+```mermaid
+flowchart TB
+    CLI["CLI REPL (src/index.ts)"] --> SM
+    Daemon["Future HTTP + SSE Daemon (Step 6)"] -.-> SM
+    SM["SessionManager (src/session.ts)<br/>Live session cache · prefix lookup · startup crash recovery"] --> S1["AgentSession #1<br/>cwd: /repo-a · single-flight lock · pub/sub"]
+    SM --> S2["AgentSession #2<br/>cwd: /repo-b · single-flight lock · pub/sub"]
+    S1 --> Loop["runAgentLoop (src/loop.ts)<br/>passes ToolContext { cwd, signal, sessionId }"]
+    S2 --> Loop
+    S1 --> Port["SessionStore Port (src/store.ts)"]
+    S2 --> Port
+    Port --> SQLite["SqliteSessionStore (node:sqlite WAL)<br/>sessions metadata + state_json checkpoint + session_events log"]
+    Port --> Mem["InMemorySessionStore (tests / ephemeral)"]
+```
+
+Four architectural seams were tightened in this step:
+
+1. **Headless `AgentSession` (`src/session.ts`):** Owns one thread's identity (`id`, `cwd`, `title`), model/provider config, `messages`, `ContextTracker`, single-flight turn execution, atomic rollback, and multi-consumer event fan-out. Zero UI or transport imports.
+2. **Multi-thread `SessionManager` (`src/session.ts`):** Manages session creation, unique-prefix ID resolution (`/resume a1b2`), live in-memory instance caching (so two clients attaching to the same session share one live `AgentSession`), and automatic startup crash recovery.
+3. **`ToolContext` on `ToolDefinition.execute(input, ctx)` (`src/types.ts`, `src/tools.ts`, `src/tool-registry.ts`, `src/loop.ts`):** Every tool call now receives `{ cwd, signal, sessionId }`. Tools no longer depend on process-global `process.cwd()`, child processes (`git`, future `bash`) cancel cleanly on `AbortSignal`, and aborts inside tools are re-thrown rather than swallowed as recoverable `isError` tool results.
+4. **Hybrid Event-Sourced `SessionStore` (`src/store.ts`):** Durable persistence built on Node's built-in `node:sqlite` (`DatabaseSync`, zero npm dependencies) behind a narrow `SessionStore` port.
+
+---
+
+## 2. Persistence Rationale: Why a Hybrid Event-Sourced SQLite Store?
+
+When designing local persistence for a coding harness, there are two classic choices — **per-session JSONL files** or a **normalized SQLite database** — and each has a clear blind spot when used alone:
+
+| Dimension | Per-Session JSONL (`<id>.jsonl`) | Pure Normalized SQLite | **Hybrid Event-Sourced SQLite (Chosen)** |
+| :--- | :--- | :--- | :--- |
+| **Sidebar listing & sorting** | Slow / requires a separate `index.json` that can drift out of sync | Instant indexed `ORDER BY updated_at DESC` | **Instant indexed `sessions` table** |
+| **Schema evolution** (e.g. adding `approval_requested` later) | Zero migrations (just append new JSON objects) | Requires `ALTER TABLE` / new tables per event shape | **Zero migrations** (`session_events.payload_json`) |
+| **Reconnect catch-up (`afterSeq=N`)** | O(N) file scan + line parsing | Indexed `WHERE session_id = ? AND seq > ?` | **Indexed `PRIMARY KEY (session_id, seq)`** |
+| **Fast cold resume + `/restore` + rollback** | Must replay full log and reconstruct compactions/rollbacks | Requires complex relational message/snapshot tables | **O(1) `sessions.state_json` atomic checkpoint** |
+| **Crash safety & parallel threads** | Torn last line on kill; manual file locking | WAL mode atomic transactions | **WAL mode + `BEGIN IMMEDIATE` transactions** |
+| **Dependencies** | None | Often native C++ addons (`better-sqlite3`) | **Zero npm deps** (Node built-in `node:sqlite`) |
+
+### The Hybrid Schema
+
+1. **`sessions` table (Relational Metadata + Atomic Checkpoint)**
+   - Stores indexed queryable metadata: `id`, `title`, `cwd`, `provider_id`, `model`, `prompt_caching`, `context_window_override`, `status`, `owner_pid`, `active_turn_id`, `message_count`, `last_seq`, `created_at`, `updated_at`.
+   - Stores a single `state_json` column holding `{ messages, contextTracker }` — the exact last **committed** state (including compaction stats and the 1-slot `/restore` snapshot!).
+   - Sidebar listing (`listSessions()`) never reads `state_json` or touches `session_events`. Resuming a 500-turn thread (`getSession()`) is a single O(1) primary-key read.
+
+2. **`session_events` table (Append-Only JSON Event Log)**
+   - Columns: `(session_id, seq, type, created_at, payload_json)` with `PRIMARY KEY (session_id, seq)` and `ON DELETE CASCADE`.
+   - Every committed event gets a strictly monotonic `seq` allocated inside a `BEGIN IMMEDIATE` transaction alongside `sessions.last_seq`.
+   - Gives JSONL-like schema flexibility for future event types (`approval_requested`, `approval_resolved`, sub-agent events) while supporting indexed `WHERE session_id = ? AND seq > ? ORDER BY seq ASC` replay for HTTP/SSE reconnects in Step 6.
+
+---
+
+## 3. Committed vs. Ephemeral Events & Zero-Race `afterSeq` Replay
+
+Not every event belongs in SQLite:
+
+- **Committed (`StoredSessionEvent`, `seq: number`):** `user_message`, `iteration_start`, `tool_start`, `tool_end`, `compaction`, `assistant_message`, `turn_end`, `max_iterations`, `turn_completed`, `turn_failed`, `session_updated`. Persisted atomically in `session_events`, assigned monotonic `seq`, and broadcast to live subscribers.
+- **Ephemeral (`EphemeralSessionEvent`, `seq: null`):** `text_delta`. Broadcast live in memory to all attached subscribers so terminals and web UIs stream token-by-token, without writing thousands of SQLite rows per reply. Once the model finishes an iteration, the complete `assistant_message` is persisted with a real `seq`.
+
+### Why Synchronous `SessionStore` Eliminates the Catch-Up Race
+
+A subtle bug in async pub/sub systems happens when a client reconnects mid-turn with `afterSeq = 12`:
+1. Client awaits `db.getEvents(id, { afterSeq: 12 })` (returns `13, 14`).
+2. While that Promise is awaiting, event `15` fires to live subscribers.
+3. Client registers its live listener and permanently misses `15` (or needs a complex temporary buffer + deduplicator).
+
+Because Node's built-in `DatabaseSync` (and `InMemorySessionStore`) executes **synchronously** on the JS event loop, `session.subscribe(listener, { afterSeq })` replays `seq > afterSeq` and registers `listener` in `subscribers` in the **same synchronous tick** — zero race window, zero missed events, zero duplicates.
+
+---
+
+## 4. Concurrency, Atomic Rollback & Crash Recovery
+
+- **Parallel across sessions, single-flight within a session (in-process & cross-process):** `SessionManager` can run any number of `AgentSession`s concurrently via `Promise.all(...)`, each isolated to its own `cwd`, `messages`, `ContextTracker`, and `AbortController`. `store.beginRun()` atomically checks `status` and records `owner_pid` + `active_turn_id` inside a `BEGIN IMMEDIATE` transaction, rejecting concurrent turns on the same session both within a process and across multiple CLI processes (mapping cleanly to HTTP `409 Conflict` in Step 6).
+- **Atomic checkpoint + event commits:** Turn start (`beginRun`), turn completion/rollback, compaction, and metadata updates (`commitCheckpoint`) write both the `sessions` row update and the corresponding `session_events` entry in a **single** SQLite transaction so crashes can never leave a committed checkpoint without its terminal event.
+- **Atomic rollback on error / timeout / cancel:** Before a turn starts, `AgentSession` snapshots `messages`, `ContextTrackerState`, and `title`. `beginRun()` marks `status = 'running'` **without** overwriting `state_json` or persisting tentative auto-derived titles. If the turn fails, times out, or is cancelled (even late during `turn_end`), both memory and SQLite restore to the pre-turn checkpoint, and a `turn_failed { aborted, rolledBack: true }` event is appended atomically.
+- **PID-aware crash recovery on restart:** If a process is killed (`SIGKILL` / power loss) mid-turn, `sessions.state_json` still holds the last clean pre-turn checkpoint (never a half-written `tool_use` without `tool_results`). On next startup, `SessionManager` calls `store.recoverInterruptedSessions()`, which checks `owner_pid` liveness so another live CLI terminal is never clobbered, flips only dead-process `running` sessions back to `idle`, and appends `turn_failed` using the recorded `active_turn_id`.
+- **Graceful async shutdown:** `await manager.close()` marks sessions as closing, cancels active runs, awaits rollback persistence before closing SQLite, and ensures no in-flight turn crashes with `database is not open`.
+
+---
+
+## 5. CLI Usage
+
+`src/index.ts` is now a thin subscriber/command client over `SessionManager`:
+
+- **CLI flags:**
+  - `pnpm start` — create a new persisted session in the current directory
+  - `pnpm start --resume <id|prefix>` (or `-r`) — resume a saved session
+  - `pnpm start --continue` (or `-c`) — resume the most recently updated session
+  - `pnpm start --cwd <dir>` — bind a new session to a specific working directory
+  - `pnpm start --db <path>` — override SQLite database path (default `~/.my-pie/sessions.db` or `MY_PIE_DB_PATH`)
+- **New REPL commands:** `/sessions`, `/new [cwd]`, `/resume <id|prefix>`, `/title <text>`.

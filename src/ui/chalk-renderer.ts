@@ -1,6 +1,7 @@
 import { stripVTControlCharacters } from "node:util";
 import chalk from "chalk";
 import type { ContextBreakdown } from "../context.js";
+import type { SessionRecord } from "../store.js";
 import type { ContextSnapshot, LoopEvent, TokenUsage } from "../types.js";
 import type { BannerInfo, Renderer } from "./renderer.js";
 
@@ -144,19 +145,29 @@ export function createChalkRenderer(
     renderBanner(info: BannerInfo): void {
       flushStreamLine();
       const title = chalk.bold.white("my-pie");
-      const meta = [
+      const metaParts = [
+        ...(info.sessionId
+          ? [`${chalk.dim("session:")} ${chalk.magenta(info.sessionId)}`]
+          : []),
         `${chalk.dim("provider:")} ${chalk.cyan(info.providerId)}`,
         `${chalk.dim("model:")} ${chalk.white(info.model)}`,
         `${chalk.dim("cache:")} ${info.promptCaching ? chalk.green("on") : chalk.yellow("off")}`,
         `${chalk.dim("ctx:")} ${chalk.white(formatCompactTokens(info.contextWindow))}`,
         `${chalk.dim("tools:")} ${chalk.white(String(info.exposedToolCount))}`,
-      ].join(chalk.dim("  |  "));
+      ];
+      const meta = metaParts.join(chalk.dim("  |  "));
 
       writeLine(out, `\n${title}  ${meta}`);
+      if (info.cwd || info.title) {
+        const details: string[] = [];
+        if (info.title) details.push(`${chalk.dim("title:")} ${info.title}`);
+        if (info.cwd) details.push(`${chalk.dim("cwd:")} ${chalk.dim(info.cwd)}`);
+        writeLine(out, `  ${details.join(chalk.dim("  |  "))}`);
+      }
       writeLine(
         out,
         chalk.dim(
-          "Commands: /use <provider> [model] · /models · /model <name> · /context [size] · /compact [--summarize] · /restore · /cache on|off · /clear · /exit",
+          "Commands: /sessions · /new [cwd] · /resume <id> · /title <text> · /use <provider> [model] · /models · /model <name> · /context [size] · /compact [--summarize] · /restore · /cache on|off · /clear · /exit",
         ),
       );
       writeLine(out, chalk.dim("─".repeat(72)));
@@ -282,6 +293,37 @@ export function createChalkRenderer(
       }
       if (models.length > limit) {
         writeLine(out, chalk.dim(`  … and ${models.length - limit} more`));
+      }
+      writeLine(out);
+    },
+
+    renderSessions(sessions: SessionRecord[], activeSessionId?: string): void {
+      flushStreamLine();
+      if (sessions.length === 0) {
+        this.renderInfo("No saved sessions yet.");
+        return;
+      }
+
+      writeLine(
+        out,
+        `\n${chalk.bold("Saved sessions")} ${chalk.dim(`(${sessions.length})`)}`,
+      );
+      for (const s of sessions) {
+        const isActive = s.id === activeSessionId;
+        const marker = isActive ? chalk.green("●") : chalk.dim("○");
+        const idText = isActive ? chalk.bold.magenta(s.id) : chalk.magenta(s.id);
+        const statusBadge =
+          s.status === "running"
+            ? ` ${chalk.yellow("[running]")}`
+            : s.status === "error"
+              ? ` ${chalk.red("[error]")}`
+              : "";
+        const titleText = isActive ? chalk.bold.white(s.title) : chalk.white(s.title);
+        const meta = chalk.dim(
+          `${s.providerId}:${s.model} · ${s.messageCount} msgs · ${s.updatedAt.slice(0, 19).replace("T", " ")}Z`,
+        );
+        writeLine(out, `  ${marker} ${idText}${statusBadge}  ${titleText}`);
+        writeLine(out, `      ${meta}`);
       }
       writeLine(out);
     },

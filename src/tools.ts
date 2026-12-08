@@ -3,7 +3,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import { z } from "zod";
-import type { ToolDefinition } from "./types.js";
+import type { ToolContext, ToolDefinition } from "./types.js";
 
 const execFile = promisify(execFileCb);
 
@@ -47,10 +47,22 @@ function truncate(text: string, maxChars: number): string {
   return `${text.slice(0, maxChars)}\n\n... [truncated at ${maxChars} chars]`;
 }
 
-async function runGit(rootDir: string, args: string[]): Promise<string> {
+function resolveToolRoot(
+  pinnedRootDir: string | undefined,
+  ctx?: ToolContext,
+): string {
+  return pinnedRootDir ?? ctx?.cwd ?? process.cwd();
+}
+
+async function runGit(
+  rootDir: string,
+  args: string[],
+  signal?: AbortSignal,
+): Promise<string> {
   const { stdout } = await execFile("git", args, {
     cwd: rootDir,
     maxBuffer: 2 * 1024 * 1024,
+    signal,
   });
   return stdout.trim();
 }
@@ -59,8 +71,11 @@ async function runGit(rootDir: string, args: string[]): Promise<string> {
  * Eager core coding tools: declared directly in `request.tools` from turn 1.
  * Small token footprint, cached once and read cheaply on every subsequent turn,
  * zero discovery latency, and native provider schema enforcement.
+ *
+ * When `pinnedRootDir` is omitted, each tool dynamically uses `ctx.cwd`,
+ * allowing a single toolset to serve parallel sessions in different directories.
  */
-export function createCoreTools(rootDir: string = process.cwd()): ToolDefinition<any>[] {
+export function createCoreTools(pinnedRootDir?: string): ToolDefinition<any>[] {
   const listFiles = defineTool({
     name: "list_files",
     description: "List files and directories inside a directory relative to the workspace root.",
@@ -70,7 +85,8 @@ export function createCoreTools(rootDir: string = process.cwd()): ToolDefinition
         .default(".")
         .describe("Relative directory path to list (defaults to '.')"),
     }),
-    async execute({ path: dirPath }) {
+    async execute({ path: dirPath }, ctx) {
+      const rootDir = resolveToolRoot(pinnedRootDir, ctx);
       const target = resolveInsideRoot(rootDir, dirPath);
       const entries = await fs.readdir(target, { withFileTypes: true });
       const lines = entries
@@ -88,7 +104,8 @@ export function createCoreTools(rootDir: string = process.cwd()): ToolDefinition
     inputSchema: z.object({
       path: z.string().describe("Relative path to the file to read"),
     }),
-    async execute({ path: filePath }) {
+    async execute({ path: filePath }, ctx) {
+      const rootDir = resolveToolRoot(pinnedRootDir, ctx);
       const target = resolveInsideRoot(rootDir, filePath);
       const content = await fs.readFile(target, "utf8");
       return truncate(content, MAX_READ_CHARS);
@@ -110,13 +127,14 @@ export function createCoreTools(rootDir: string = process.cwd()): ToolDefinition
         .default(false)
         .describe("Match case exactly when true"),
     }),
-    async execute({ query, path: startPath, caseSensitive }) {
-      const root = path.resolve(rootDir);
+    async execute({ query, path: startPath, caseSensitive }, ctx) {
+      const root = path.resolve(resolveToolRoot(pinnedRootDir, ctx));
       const startTarget = resolveInsideRoot(root, startPath);
       const needle = caseSensitive ? query : query.toLowerCase();
       const matches: string[] = [];
 
       async function walk(current: string): Promise<void> {
+        ctx?.signal?.throwIfAborted();
         if (matches.length >= MAX_GREP_MATCHES) return;
         const stat = await fs.stat(current);
 
@@ -167,7 +185,8 @@ export function createCoreTools(rootDir: string = process.cwd()): ToolDefinition
       path: z.string().describe("Relative path to write"),
       content: z.string().describe("Full UTF-8 content to write to the file"),
     }),
-    async execute({ path: filePath, content }) {
+    async execute({ path: filePath, content }, ctx) {
+      const rootDir = resolveToolRoot(pinnedRootDir, ctx);
       const target = resolveInsideRoot(rootDir, filePath);
       await fs.mkdir(path.dirname(target), { recursive: true });
       await fs.writeFile(target, content, "utf8");
@@ -188,7 +207,8 @@ export function createCoreTools(rootDir: string = process.cwd()): ToolDefinition
         .default(false)
         .describe("Replace every occurrence when true; otherwise requires a unique match"),
     }),
-    async execute({ path: filePath, target, replacement, replaceAll }) {
+    async execute({ path: filePath, target, replacement, replaceAll }, ctx) {
+      const rootDir = resolveToolRoot(pinnedRootDir, ctx);
       const resolved = resolveInsideRoot(rootDir, filePath);
       const original = await fs.readFile(resolved, "utf8");
       const occurrences = original.split(target).length - 1;
@@ -220,14 +240,15 @@ export function createCoreTools(rootDir: string = process.cwd()): ToolDefinition
  * context tokens until the model explicitly asks for them.
  */
 export function createDeferredTools(
-  rootDir: string = process.cwd(),
+  pinnedRootDir?: string,
 ): Array<{ tool: ToolDefinition<any>; category: string }> {
   const gitStatus = defineTool({
     name: "git_status",
     description: "Show concise git working tree status (`git status --short`).",
     inputSchema: z.object({}),
-    async execute() {
-      const out = await runGit(rootDir, ["status", "--short"]);
+    async execute(_input, ctx) {
+      const rootDir = resolveToolRoot(pinnedRootDir, ctx);
+      const out = await runGit(rootDir, ["status", "--short"], ctx?.signal);
       return out || "(working tree clean)";
     },
   });
@@ -239,14 +260,15 @@ export function createDeferredTools(
       path: z.string().optional().describe("Optional relative file or directory path"),
       staged: z.boolean().default(false).describe("Show staged changes (--cached) when true"),
     }),
-    async execute({ path: targetPath, staged }) {
+    async execute({ path: targetPath, staged }, ctx) {
+      const rootDir = resolveToolRoot(pinnedRootDir, ctx);
       const args = ["diff"];
       if (staged) args.push("--cached");
       if (targetPath) {
         resolveInsideRoot(rootDir, targetPath);
         args.push("--", targetPath);
       }
-      const out = await runGit(rootDir, args);
+      const out = await runGit(rootDir, args, ctx?.signal);
       return out ? truncate(out, MAX_DIFF_CHARS) : "(no diff)";
     },
   });
@@ -263,8 +285,13 @@ export function createDeferredTools(
         .default(10)
         .describe("Maximum number of commits to return (1-50)"),
     }),
-    async execute({ limit }) {
-      const out = await runGit(rootDir, ["log", `-n`, String(limit), "--oneline"]);
+    async execute({ limit }, ctx) {
+      const rootDir = resolveToolRoot(pinnedRootDir, ctx);
+      const out = await runGit(
+        rootDir,
+        ["log", "-n", String(limit), "--oneline"],
+        ctx?.signal,
+      );
       return out || "(no commits)";
     },
   });

@@ -9,6 +9,7 @@ import type {
   StopReason,
   TokenUsage,
   ToolCall,
+  ToolContext,
   ToolDefinition,
   ToolResult,
 } from "./types.js";
@@ -44,6 +45,7 @@ function createTurnSignal(
 async function executeToolCall(
   call: ToolCall,
   toolMap: Map<string, ToolDefinition<any>>,
+  toolContext: ToolContext,
 ): Promise<{ output: string; isError: boolean }> {
   const tool = toolMap.get(call.name);
   if (!tool) {
@@ -62,9 +64,12 @@ async function executeToolCall(
   }
 
   try {
-    const output = await tool.execute(parsed.data);
+    const output = await tool.execute(parsed.data, toolContext);
     return { output, isError: false };
   } catch (err) {
+    if (toolContext.signal?.aborted) {
+      throw err;
+    }
     const message = err instanceof Error ? err.message : String(err);
     return {
       output: `Error executing "${call.name}": ${message}`,
@@ -100,13 +105,21 @@ export async function* runAgentLoop(
     turnTimeoutMs,
     contextTracker,
     autoCompact,
+    cwd = process.cwd(),
+    sessionId,
   } = options;
 
   const toolMap = new Map(tools.map((tool) => [tool.name, tool]));
+  const toolContext: ToolContext = {
+    cwd,
+    ...(signal ? { signal } : {}),
+    ...(sessionId ? { sessionId } : {}),
+  };
 
   for (let iteration = 1; iteration <= maxIterations; iteration++) {
     signal?.throwIfAborted();
     yield { type: "iteration_start", iteration };
+    signal?.throwIfAborted();
 
     // 0. High-water-mark auto-compaction (only triggers when crossing threshold
     //    so normal turns remain append-only and preserve prompt cache hits).
@@ -161,6 +174,7 @@ export async function* runAgentLoop(
 
     // 1. Stream one turn through the active provider adapter.
     try {
+      turnSignal?.throwIfAborted();
       for await (const event of provider.streamTurn({
         model,
         system,
@@ -219,7 +233,11 @@ export async function* runAgentLoop(
         input: call.input,
       };
 
-      const { output, isError } = await executeToolCall(call, toolMap);
+      const { output, isError } = await executeToolCall(
+        call,
+        toolMap,
+        toolContext,
+      );
 
       yield {
         type: "tool_end",

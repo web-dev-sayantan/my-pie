@@ -136,7 +136,7 @@ export class ToolRegistry {
           .default({})
           .describe("JSON arguments object matching the deferred tool's schema"),
       }),
-      execute: async ({ name, arguments: rawArgs }) => {
+      execute: async ({ name, arguments: rawArgs }, ctx) => {
         const entry = this.deferredEntries.get(name);
         if (!entry) {
           throw new Error(
@@ -151,7 +151,7 @@ export class ToolRegistry {
           );
         }
 
-        return entry.tool.execute(parsed.data);
+        return entry.tool.execute(parsed.data, ctx);
       },
     });
 
@@ -165,13 +165,13 @@ export class ToolRegistry {
  *   - Deferred long-tail tools (`git_status`, `git_diff`, `git_log`) behind `tool_search`/`tool_call`
  */
 export function createDefaultToolRegistry(
-  rootDir: string = process.cwd(),
+  pinnedRootDir?: string,
 ): ToolRegistry {
   const registry = new ToolRegistry();
-  for (const tool of createCoreTools(rootDir)) {
+  for (const tool of createCoreTools(pinnedRootDir)) {
     registry.eager(tool);
   }
-  for (const { tool, category } of createDeferredTools(rootDir)) {
+  for (const { tool, category } of createDeferredTools(pinnedRootDir)) {
     registry.deferred(tool, category);
   }
   return registry;

@@ -15,6 +15,12 @@ import { runAgentLoop } from "./loop.js";
 import { buildAnthropicRequest } from "./providers/anthropic.js";
 import { buildOpenAIRequest } from "./providers/openai-compatible.js";
 import { openRouterUsesExplicitCache } from "./providers/registry.js";
+import { SessionManager } from "./session.js";
+import {
+  InMemorySessionStore,
+  SqliteSessionStore,
+  type SessionEvent,
+} from "./store.js";
 import { ToolRegistry } from "./tool-registry.js";
 import { createCoreTools, createStarterTools, defineTool } from "./tools.js";
 import type {
@@ -473,30 +479,44 @@ async function verifyCoreFileTools() {
     const tools = createCoreTools(tmpDir);
     const byName = new Map(tools.map((t) => [t.name, t]));
 
-    await byName.get("write_file")!.execute({
-      path: "notes/hello.txt",
-      content: "alpha\nbeta\ngamma\n",
-    });
+    const ctx = { cwd: tmpDir };
 
-    await byName.get("edit_file")!.execute({
-      path: "notes/hello.txt",
-      target: "beta",
-      replacement: "BETA_EDITED",
-      replaceAll: false,
-    });
+    await byName.get("write_file")!.execute(
+      {
+        path: "notes/hello.txt",
+        content: "alpha\nbeta\ngamma\n",
+      },
+      ctx,
+    );
 
-    const content = await byName.get("read_file")!.execute({ path: "notes/hello.txt" });
+    await byName.get("edit_file")!.execute(
+      {
+        path: "notes/hello.txt",
+        target: "beta",
+        replacement: "BETA_EDITED",
+        replaceAll: false,
+      },
+      ctx,
+    );
+
+    const content = await byName
+      .get("read_file")!
+      .execute({ path: "notes/hello.txt" }, ctx);
     assert.equal(content, "alpha\nBETA_EDITED\ngamma\n");
 
-    const grepResult = await byName.get("grep")!.execute({
-      query: "beta_edited",
-      path: ".",
-      caseSensitive: false,
-    });
+    const grepResult = await byName.get("grep")!.execute(
+      {
+        query: "beta_edited",
+        path: ".",
+        caseSensitive: false,
+      },
+      ctx,
+    );
     assert.ok(grepResult.includes("notes/hello.txt:2: BETA_EDITED"));
 
     await assert.rejects(
-      async () => byName.get("read_file")!.execute({ path: "../outside.txt" }),
+      async () =>
+        byName.get("read_file")!.execute({ path: "../outside.txt" }, ctx),
       /escapes workspace root/,
     );
   } finally {
@@ -562,6 +582,25 @@ function verifyChalkRenderer() {
   renderer.renderError("Connection refused");
   renderer.renderEvent({ type: "text_delta", text: "fresh turn" });
   renderer.renderModels("omlx", ["qwen2.5-coder", "llama-3.3"], "qwen2.5-coder");
+  renderer.renderSessions(
+    [
+      {
+        id: "ses_111111111111",
+        title: "Refactor auth flow",
+        cwd: "/tmp/repo",
+        providerId: "omlx",
+        model: "qwen2.5-coder",
+        promptCaching: true,
+        contextWindowOverride: null,
+        status: "idle",
+        messageCount: 6,
+        lastSeq: 14,
+        createdAt: "2026-12-08T10:00:00.000Z",
+        updatedAt: "2026-12-08T10:05:00.000Z",
+      },
+    ],
+    "ses_111111111111",
+  );
 
   const stdoutText = outChunks.join("");
   const stderrText = errChunks.join("");
@@ -576,6 +615,8 @@ function verifyChalkRenderer() {
   assert.ok(stdoutText.includes("compacted [mask_tools]"));
   assert.ok(stdoutText.includes("ctx 1.6k/32.8k (5%)"));
   assert.ok(stdoutText.includes("qwen2.5-coder"));
+  assert.ok(stdoutText.includes("ses_111111111111"));
+  assert.ok(stdoutText.includes("Refactor auth flow"));
   assert.ok(stdoutText.includes("partial stream\n"), "Mid-stream text must be flushed on error");
   assert.ok(stderrText.includes("Connection refused"));
   assert.ok(renderer.promptLabel().includes("you"));
@@ -1001,6 +1042,908 @@ async function verifyContextTrackingAndCompaction() {
   );
 }
 
+async function verifyToolContextAndSignalAbort() {
+  const dirA = await fs.mkdtemp(path.join(os.tmpdir(), "my-pie-ctx-a-"));
+  const dirB = await fs.mkdtemp(path.join(os.tmpdir(), "my-pie-ctx-b-"));
+
+  try {
+    // 1. Unpinned core tools dynamically sandbox to ctx.cwd per call
+    const sharedTools = createCoreTools();
+    const byName = new Map(sharedTools.map((t) => [t.name, t]));
+    await byName
+      .get("write_file")!
+      .execute({ path: "who.txt", content: "dir-A" }, { cwd: dirA });
+    await byName
+      .get("write_file")!
+      .execute({ path: "who.txt", content: "dir-B" }, { cwd: dirB });
+
+    assert.equal(
+      await byName.get("read_file")!.execute({ path: "who.txt" }, { cwd: dirA }),
+      "dir-A",
+    );
+    assert.equal(
+      await byName.get("read_file")!.execute({ path: "who.txt" }, { cwd: dirB }),
+      "dir-B",
+    );
+
+    // 2. Deferred tool via tool_call receives full ToolContext (cwd + sessionId + signal)
+    let capturedCtx: { cwd: string; sessionId?: string; hasSignal: boolean } | null = null;
+    const registry = new ToolRegistry().deferred(
+      defineTool({
+        name: "inspect_ctx",
+        description: "Capture ToolContext",
+        inputSchema: z.object({}),
+        execute(_input, ctx) {
+          capturedCtx = {
+            cwd: ctx.cwd,
+            sessionId: ctx.sessionId,
+            hasSignal: ctx.signal !== undefined,
+          };
+          return "ok";
+        },
+      }),
+      "debug",
+    );
+
+    const { provider } = createMockProvider("mock-ctx", [
+      [
+        {
+          type: "response_complete",
+          assistantMessage: {
+            role: "assistant",
+            text: "",
+            toolCalls: [
+              {
+                id: "tc1",
+                name: "tool_call",
+                input: { name: "inspect_ctx", arguments: {} },
+              },
+            ],
+          },
+          stopReason: "tool_use",
+          usage: ZERO_USAGE,
+        },
+      ],
+      [
+        {
+          type: "response_complete",
+          assistantMessage: { role: "assistant", text: "done", toolCalls: [] },
+          stopReason: "end_turn",
+          usage: ZERO_USAGE,
+        },
+      ],
+    ]);
+
+    const controller = new AbortController();
+    for await (const _ of runAgentLoop({
+      provider,
+      model: "mock",
+      system: "sys",
+      messages: [{ role: "user", content: "check ctx" }],
+      tools: registry.toLoopTools(),
+      cwd: dirA,
+      sessionId: "ses_ctx_test",
+      signal: controller.signal,
+    })) {
+      // consume
+    }
+
+    assert.deepEqual(capturedCtx, {
+      cwd: dirA,
+      sessionId: "ses_ctx_test",
+      hasSignal: true,
+    });
+
+    // 3. Aborting inside a tool re-throws instead of swallowing into isError ToolResult
+    const abortController = new AbortController();
+    const slowTool = defineTool({
+      name: "slow_tool",
+      description: "Waits until aborted",
+      inputSchema: z.object({}),
+      execute(_input, ctx) {
+        return new Promise<string>((_, reject) => {
+          ctx.signal?.addEventListener(
+            "abort",
+            () => reject(ctx.signal?.reason ?? new Error("Aborted")),
+            { once: true },
+          );
+          setTimeout(() => abortController.abort(new Error("User cancelled")), 15);
+        });
+      },
+    });
+
+    const { provider: abortProvider } = createMockProvider("mock-tool-abort", [
+      [
+        {
+          type: "response_complete",
+          assistantMessage: {
+            role: "assistant",
+            text: "",
+            toolCalls: [{ id: "tc_slow", name: "slow_tool", input: {} }],
+          },
+          stopReason: "tool_use",
+          usage: ZERO_USAGE,
+        },
+      ],
+    ]);
+
+    await assert.rejects(async () => {
+      for await (const _ of runAgentLoop({
+        provider: abortProvider,
+        model: "mock",
+        system: "sys",
+        messages: [{ role: "user", content: "run slow" }],
+        tools: [slowTool],
+        signal: abortController.signal,
+      })) {
+        // wait
+      }
+    }, /User cancelled/);
+  } finally {
+    await fs.rm(dirA, { recursive: true, force: true });
+    await fs.rm(dirB, { recursive: true, force: true });
+  }
+
+  console.log("PASS: ToolContext propagation (dynamic cwd, deferred tools, abort re-throw)");
+}
+
+async function verifyHybridSqliteStoreAndRestartSurvival() {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "my-pie-sqlite-"));
+  const dbPath = path.join(tmpDir, "sessions.db");
+  const workDir = path.join(tmpDir, "workspace");
+  await fs.mkdir(workDir, { recursive: true });
+  await fs.writeFile(
+    path.join(workDir, "big.txt"),
+    Array.from({ length: 40 }, (_, i) => `line ${i + 1}: ${"x".repeat(30)}`).join("\n"),
+    "utf8",
+  );
+
+  try {
+    // Phase 1: Create session, run multi-iteration turn with streaming deltas + tool call, compact
+    const store1 = new SqliteSessionStore(dbPath);
+    const { provider: provider1 } = createMockProvider("mock-persist", [
+      [
+        { type: "text_delta", text: "Reading " },
+        { type: "text_delta", text: "big.txt..." },
+        {
+          type: "response_complete",
+          assistantMessage: {
+            role: "assistant",
+            text: "Reading big.txt...",
+            toolCalls: [{ id: "c1", name: "read_file", input: { path: "big.txt" } }],
+          },
+          stopReason: "tool_use",
+          usage: {
+            inputTokens: 200,
+            promptTokens: 200,
+            outputTokens: 30,
+            cacheReadTokens: 0,
+            cacheWriteTokens: 0,
+          },
+        },
+      ],
+      [
+        { type: "text_delta", text: "Done reading." },
+        {
+          type: "response_complete",
+          assistantMessage: {
+            role: "assistant",
+            text: "Done reading.",
+            toolCalls: [],
+          },
+          stopReason: "end_turn",
+          usage: {
+            inputTokens: 900,
+            promptTokens: 900,
+            outputTokens: 20,
+            cacheReadTokens: 0,
+            cacheWriteTokens: 0,
+          },
+        },
+      ],
+    ]);
+
+    const manager1 = new SessionManager({
+      store: store1,
+      resolveProvider: () => provider1,
+    });
+
+    const session1 = manager1.createSession({
+      provider: provider1,
+      model: "mock-model",
+      cwd: workDir,
+    });
+
+    const liveEvents: SessionEvent[] = [];
+    const unsub = session1.subscribe((e) => liveEvents.push(e));
+
+    const turn1 = await session1.sendMessage("Inspect big.txt for me");
+    assert.equal(turn1.ok, true);
+    unsub();
+
+    // Ephemeral text_delta streamed live (seq === null), never stored in SQLite
+    const liveDeltas = liveEvents.filter((e) => e.type === "text_delta");
+    assert.equal(liveDeltas.length, 3);
+    assert.ok(liveDeltas.every((e) => e.seq === null));
+
+    const persistedAfterTurn1 = session1.getEvents();
+    assert.equal(
+      persistedAfterTurn1.some((e) => (e as { type: string }).type === "text_delta"),
+      false,
+      "Ephemeral text_delta must not bloat session_events",
+    );
+    assert.deepEqual(
+      persistedAfterTurn1.map((e) => e.seq),
+      persistedAfterTurn1.map((_, idx) => idx + 1),
+      "Persisted event sequence numbers must be strictly monotonic starting at 1",
+    );
+
+    // Auto-title derived from first prompt
+    assert.equal(session1.getRecord().title, "Inspect big.txt for me");
+
+    // Manual compaction persists updated checkpoint AND /restore snapshot
+    const compacted = await session1.compact({ keepRecentToolMessages: 0 });
+    assert.equal(compacted.changed, true);
+    assert.equal(compacted.stage, "mask_tools");
+    assert.equal(session1.getContextBreakdown().canRestore, true);
+
+    const savedId = session1.id;
+    const seqBeforeRestart = session1.getRecord().lastSeq;
+    await manager1.close();
+
+    // Phase 2: Fresh process restart against the same SQLite DB
+    const store2 = new SqliteSessionStore(dbPath);
+    const { provider: provider2 } = createMockProvider("mock-persist", [
+      [
+        { type: "text_delta", text: "Resumed fine!" },
+        {
+          type: "response_complete",
+          assistantMessage: {
+            role: "assistant",
+            text: "Resumed fine!",
+            toolCalls: [],
+          },
+          stopReason: "end_turn",
+          usage: ZERO_USAGE,
+        },
+      ],
+    ]);
+
+    const manager2 = new SessionManager({
+      store: store2,
+      resolveProvider: (id) => {
+        assert.equal(id, "mock-persist");
+        return provider2;
+      },
+    });
+
+    const listed = manager2.listSessions();
+    assert.equal(listed.length, 1);
+    assert.equal(listed[0]?.id, savedId);
+    assert.equal(listed[0]?.title, "Inspect big.txt for me");
+
+    // Lookup by short hex prefix (without `ses_`)
+    const resumed = manager2.getSession(savedId.slice(4, 10));
+    assert.ok(resumed, "Should hydrate persisted session by unique prefix");
+    assert.equal(resumed.id, savedId);
+    assert.equal(resumed.cwd, path.resolve(workDir));
+    assert.equal(resumed.getMessages().length, 4);
+    assert.equal(
+      resumed.getContextBreakdown().canRestore,
+      true,
+      "/restore snapshot must survive process restart",
+    );
+
+    // Verify /restore works after restart
+    const restoreRes = resumed.restoreLastCompaction();
+    assert.equal(restoreRes.restored, true);
+    const restoredToolMsg = resumed.getMessages()[2];
+    assert.equal(restoredToolMsg?.role, "tool_results");
+    if (restoredToolMsg?.role === "tool_results") {
+      assert.ok(restoredToolMsg.results[0]?.output.includes("line 40:"));
+    }
+
+    // Verify race-free `subscribe({ afterSeq })` replays missed events + live events
+    const replayAndLive: SessionEvent[] = [];
+    const unsub2 = resumed.subscribe((e) => replayAndLive.push(e), {
+      afterSeq: seqBeforeRestart,
+    });
+    // Should already have received the `session_updated (restored)` event synchronously
+    assert.equal(replayAndLive.length, 1);
+    assert.equal(replayAndLive[0]?.type, "session_updated");
+    assert.equal(replayAndLive[0]?.seq, seqBeforeRestart + 1);
+
+    const turn2 = await resumed.sendMessage("Still remember?");
+    assert.equal(turn2.ok, true);
+    unsub2();
+
+    const committedFromSub = replayAndLive.filter((e) => e.seq !== null);
+    const seqs = committedFromSub.map((e) => e.seq as number);
+    for (let i = 1; i < seqs.length; i++) {
+      assert.equal(
+        seqs[i],
+        seqs[i - 1]! + 1,
+        "No gaps or duplicate seqs across afterSeq replay -> live handoff",
+      );
+    }
+
+    // Calling getSession again returns the exact same live instance
+    assert.equal(manager2.getSession(savedId), resumed);
+
+    await manager2.close();
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+
+  console.log("PASS: hybrid SQLite store, restart survival, /restore persistence & afterSeq replay");
+}
+
+async function verifyParallelSessionsAndCrashRecovery() {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "my-pie-parallel-"));
+  const dbPath = path.join(tmpDir, "parallel.db");
+  const dirA = path.join(tmpDir, "repo-a");
+  const dirB = path.join(tmpDir, "repo-b");
+  await fs.mkdir(dirA, { recursive: true });
+  await fs.mkdir(dirB, { recursive: true });
+
+  const makeDelayedWriterProvider = (
+    id: string,
+    fileName: string,
+    content: string,
+    delayMs: number,
+  ): LLMProvider => {
+    let step = 0;
+    return {
+      id,
+      async *streamTurn(req) {
+        await new Promise((r) => setTimeout(r, delayMs));
+        req.signal?.throwIfAborted();
+        if (step++ === 0) {
+          yield {
+            type: "response_complete",
+            assistantMessage: {
+              role: "assistant",
+              text: "",
+              toolCalls: [
+                { id: `call_${id}`, name: "write_file", input: { path: fileName, content } },
+              ],
+            },
+            stopReason: "tool_use",
+            usage: ZERO_USAGE,
+          };
+          return;
+        }
+        yield {
+          type: "response_complete",
+          assistantMessage: { role: "assistant", text: `wrote ${fileName}`, toolCalls: [] },
+          stopReason: "end_turn",
+          usage: ZERO_USAGE,
+        };
+      },
+    };
+  };
+
+  try {
+    // 1. Two parallel sessions on the same SQLite store write to isolated cwds concurrently
+    const store = new SqliteSessionStore(dbPath);
+    const providers = new Map<string, LLMProvider>([
+      ["pA", makeDelayedWriterProvider("pA", "a.txt", "hello from A", 25)],
+      ["pB", makeDelayedWriterProvider("pB", "b.txt", "hello from B", 10)],
+    ]);
+
+    const manager = new SessionManager({
+      store,
+      resolveProvider: (id) => {
+        const p = providers.get(id);
+        if (!p) throw new Error(`Missing mock provider ${id}`);
+        return p;
+      },
+    });
+
+    const sA = manager.createSession({ providerId: "pA", model: "m", cwd: dirA });
+    const sB = manager.createSession({ providerId: "pB", model: "m", cwd: dirB });
+
+    const [resA, resB] = await Promise.all([
+      sA.sendMessage("write a.txt"),
+      sB.sendMessage("write b.txt"),
+    ]);
+
+    assert.equal(resA.ok, true);
+    assert.equal(resB.ok, true);
+    assert.equal(await fs.readFile(path.join(dirA, "a.txt"), "utf8"), "hello from A");
+    assert.equal(await fs.readFile(path.join(dirB, "b.txt"), "utf8"), "hello from B");
+    await assert.rejects(() => fs.stat(path.join(dirA, "b.txt")));
+    await assert.rejects(() => fs.stat(path.join(dirB, "a.txt")));
+
+    // 2. Single-flight lock + cancel rolls back atomically (including auto-title)
+    const hungProvider: LLMProvider = {
+      id: "hung",
+      async *streamTurn(req) {
+        req.signal?.throwIfAborted();
+        await new Promise<void>((_, reject) => {
+          req.signal?.addEventListener("abort", () => reject(req.signal?.reason), {
+            once: true,
+          });
+        });
+      },
+    };
+    const sCancel = manager.createSession({
+      provider: hungProvider,
+      model: "m",
+      cwd: dirA,
+    });
+    const inFlight = sCancel.sendMessage("This turn will be cancelled");
+    await assert.rejects(
+      () => sCancel.sendMessage("Concurrent second turn on same session"),
+      /already running a turn/,
+    );
+    assert.equal(sCancel.cancel(), true);
+    const cancelOutcome = await inFlight;
+    assert.equal(cancelOutcome.ok, false);
+    if (!cancelOutcome.ok) {
+      assert.equal(cancelOutcome.aborted, true);
+    }
+    assert.equal(sCancel.getMessages().length, 0, "Cancelled first turn must roll back messages");
+    assert.equal(sCancel.getRecord().title, "New session", "Auto-title must roll back on failed first turn");
+    const lastEvt = sCancel.getEvents().at(-1);
+    assert.equal(lastEvt?.type, "turn_failed");
+
+    // 3. Simulated process crash mid-turn: claim sA via beginRun with a dead PID, reopen DB, verify recovery
+    store.beginRun(sA.id, { turnId: "turn_simulated_crash" });
+    await manager.close();
+
+    const recoveredStore = new SqliteSessionStore(dbPath, {
+      isProcessAlive: () => false,
+    });
+    const recoveredManager = new SessionManager({
+      store: recoveredStore,
+      resolveProvider: (id) => providers.get(id) ?? hungProvider,
+    });
+    assert.equal(recoveredManager.recoveredInterruptedCount, 1);
+    const recoveredA = recoveredManager.getSession(sA.id);
+    assert.ok(recoveredA);
+    assert.equal(recoveredA.getRecord().status, "idle");
+    assert.equal(recoveredA.getMessages().length, 4, "Committed checkpoint before crash preserved");
+    const recoveredEvt = recoveredA.getEvents().at(-1);
+    assert.equal(recoveredEvt?.type, "turn_failed");
+    if (recoveredEvt?.type === "turn_failed") {
+      assert.equal(recoveredEvt.turnId, "turn_simulated_crash");
+    }
+    await recoveredManager.close();
+
+    // 4. Verify InMemorySessionStore satisfies the exact same SessionStore port
+    const memStore = new InMemorySessionStore();
+    const { provider: memProv } = createMockProvider("mem", [
+      [
+        {
+          type: "response_complete",
+          assistantMessage: { role: "assistant", text: "hi from mem", toolCalls: [] },
+          stopReason: "end_turn",
+          usage: ZERO_USAGE,
+        },
+      ],
+    ]);
+    const memManager = new SessionManager({
+      store: memStore,
+      resolveProvider: () => memProv,
+    });
+    const memSession = memManager.createSession({ provider: memProv, model: "m", cwd: dirA });
+    const memOutcome = await memSession.sendMessage("hello memory");
+    assert.equal(memOutcome.ok, true);
+    assert.equal(memManager.listSessions().length, 1);
+    await memManager.close();
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+
+  console.log("PASS: parallel sessions, single-flight lock, cancel rollback & crash recovery");
+}
+
+async function verifySessionHardeningRegressions() {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "my-pie-hardening-"));
+
+  try {
+    // 1. Multi-connection / multi-CLI safety: second manager must NOT recover a live PID's turn
+    //    or allow a competing turn to overwrite it. Also checks 0700 parent dir mode.
+    const nestedDbDir = path.join(tmpDir, "private-store");
+    const dbPath = path.join(nestedDbDir, "sessions.db");
+    let releaseSlow!: () => void;
+    const slowGate = new Promise<void>((r) => {
+      releaseSlow = r;
+    });
+    const slowProvider: LLMProvider = {
+      id: "slow",
+      async *streamTurn(req) {
+        await slowGate;
+        req.signal?.throwIfAborted();
+        const lastUser = req.messages.at(-1);
+        const text =
+          lastUser?.role === "user" ? `reply:${lastUser.content}` : "reply";
+        yield {
+          type: "response_complete",
+          assistantMessage: { role: "assistant", text, toolCalls: [] },
+          stopReason: "end_turn",
+          usage: ZERO_USAGE,
+        };
+      },
+    };
+
+    const storeA = new SqliteSessionStore(dbPath);
+    if (process.platform !== "win32") {
+      const dirStat = await fs.stat(nestedDbDir);
+      assert.equal(dirStat.mode & 0o777, 0o700, "New store directory must be 0700");
+    }
+    const managerA = new SessionManager({
+      store: storeA,
+      resolveProvider: () => slowProvider,
+      createTools: () => ({ tools: [], deferredHint: "" }),
+    });
+    const sessionA = managerA.createSession({
+      provider: slowProvider,
+      model: "m",
+      cwd: tmpDir,
+    });
+
+    // Hydrate the same session on Connection B *before* Connection A starts its turn
+    // to test the worst-case stale in-memory cache scenario.
+    const storeB = new SqliteSessionStore(dbPath);
+    const managerB = new SessionManager({
+      store: storeB,
+      resolveProvider: () => slowProvider,
+      createTools: () => ({ tools: [], deferredHint: "" }),
+    });
+    const sessionB = managerB.getSession(sessionA.id);
+    assert.ok(sessionB);
+
+    const turnA = sessionA.sendMessage("first prompt");
+
+    // Opening a third manager while turnA is live must NOT recover it
+    const storeC = new SqliteSessionStore(dbPath);
+    const managerC = new SessionManager({
+      store: storeC,
+      resolveProvider: () => slowProvider,
+      createTools: () => ({ tools: [], deferredHint: "" }),
+    });
+    assert.equal(
+      managerC.recoveredInterruptedCount,
+      0,
+      "Live PID running session must not be recovered by another CLI",
+    );
+    await managerC.close();
+
+    // Competing send from Connection B must reject without touching Connection A's DB row
+    await assert.rejects(
+      () => sessionB.sendMessage("competing prompt"),
+      /already running/,
+    );
+    assert.equal(sessionB.isRunning, false);
+    assert.equal(sessionB.getMessages().length, 0);
+
+    releaseSlow();
+    const resA = await turnA;
+    assert.equal(resA.ok, true);
+    const savedAfterA = storeA.getSession(sessionA.id);
+    assert.ok(savedAfterA);
+    assert.equal(savedAfterA.record.status, "idle");
+    assert.equal(savedAfterA.state.messages.length, 2);
+    assert.equal(
+      savedAfterA.state.messages[0]?.role === "user"
+        ? savedAfterA.state.messages[0].content
+        : "",
+      "first prompt",
+    );
+    await managerB.close();
+    await managerA.close();
+
+    // 2. Atomic checkpoint + event commits: terminal/update events never bypass commitCheckpoint
+    class SpyStore extends InMemorySessionStore {
+      readonly appendEventTypes: string[] = [];
+      readonly commitEventTypes: string[] = [];
+      override appendEvent(
+        sessionId: string,
+        payload: Parameters<InMemorySessionStore["appendEvent"]>[1],
+      ) {
+        this.appendEventTypes.push(payload.type);
+        return super.appendEvent(sessionId, payload);
+      }
+      override commitCheckpoint(
+        id: string,
+        patch: Parameters<InMemorySessionStore["commitCheckpoint"]>[1],
+        event?: Parameters<InMemorySessionStore["commitCheckpoint"]>[2],
+      ) {
+        if (event) this.commitEventTypes.push(event.type);
+        return super.commitCheckpoint(id, patch, event);
+      }
+    }
+    const spyStore = new SpyStore();
+    const { provider: quickProv } = createMockProvider("quick", [
+      [
+        {
+          type: "response_complete",
+          assistantMessage: { role: "assistant", text: "ok", toolCalls: [] },
+          stopReason: "end_turn",
+          usage: ZERO_USAGE,
+        },
+      ],
+    ]);
+    const spyManager = new SessionManager({
+      store: spyStore,
+      resolveProvider: () => quickProv,
+      createTools: () => ({ tools: [], deferredHint: "" }),
+    });
+    const spySession = spyManager.createSession({
+      provider: quickProv,
+      model: "m",
+      cwd: tmpDir,
+    });
+    await spySession.sendMessage("hello atomic");
+    spySession.setTitle("Renamed");
+    assert.equal(
+      spyStore.appendEventTypes.includes("turn_completed"),
+      false,
+      "turn_completed must be committed atomically with checkpoint, not via separate appendEvent",
+    );
+    assert.equal(
+      spyStore.appendEventTypes.includes("session_updated"),
+      false,
+      "session_updated must be committed atomically with checkpoint",
+    );
+    assert.ok(spyStore.commitEventTypes.includes("turn_completed"));
+    assert.ok(spyStore.commitEventTypes.includes("session_updated"));
+    await spyManager.close();
+
+    // 3. Failed initial write (beginRun) must NOT wedge session as running
+    class FailFirstBeginRunStore extends InMemorySessionStore {
+      private failedOnce = false;
+      override beginRun(
+        id: string,
+        options?: Parameters<InMemorySessionStore["beginRun"]>[1],
+      ) {
+        if (!this.failedOnce) {
+          this.failedOnce = true;
+          throw new Error("Injected beginRun failure");
+        }
+        return super.beginRun(id, options);
+      }
+    }
+    const failStartStore = new FailFirstBeginRunStore();
+    const { provider: retryProv } = createMockProvider("retry", [
+      [
+        {
+          type: "response_complete",
+          assistantMessage: { role: "assistant", text: "recovered", toolCalls: [] },
+          stopReason: "end_turn",
+          usage: ZERO_USAGE,
+        },
+      ],
+    ]);
+    const failStartMgr = new SessionManager({
+      store: failStartStore,
+      resolveProvider: () => retryProv,
+      createTools: () => ({ tools: [], deferredHint: "" }),
+    });
+    const failStartSession = failStartMgr.createSession({
+      provider: retryProv,
+      model: "m",
+      cwd: tmpDir,
+    });
+    await assert.rejects(
+      () => failStartSession.sendMessage("fails at start"),
+      /Injected beginRun failure/,
+    );
+    assert.equal(failStartSession.isRunning, false);
+    assert.equal(failStartSession.getMessages().length, 0);
+    assert.equal(failStartSession.getRecord().title, "New session");
+    const retryOutcome = await failStartSession.sendMessage("retry works");
+    assert.equal(retryOutcome.ok, true);
+    await failStartMgr.close();
+
+    // 4. Late cancellation during `turn_end` callback must roll back, never commit
+    const { provider: lateCancelProv } = createMockProvider("late-cancel", [
+      [
+        {
+          type: "response_complete",
+          assistantMessage: { role: "assistant", text: "almost done", toolCalls: [] },
+          stopReason: "end_turn",
+          usage: ZERO_USAGE,
+        },
+      ],
+    ]);
+    const lateCancelMgr = new SessionManager({
+      store: new InMemorySessionStore(),
+      resolveProvider: () => lateCancelProv,
+      createTools: () => ({ tools: [], deferredHint: "" }),
+    });
+    const lateCancelSession = lateCancelMgr.createSession({
+      provider: lateCancelProv,
+      model: "m",
+      cwd: tmpDir,
+    });
+    let lateCancelAccepted = false;
+    lateCancelSession.subscribe((e) => {
+      if (e.type === "turn_end") {
+        lateCancelAccepted = lateCancelSession.cancel();
+      }
+    });
+    const lateCancelOutcome = await lateCancelSession.sendMessage("cancel at turn_end");
+    assert.equal(lateCancelAccepted, true);
+    assert.equal(lateCancelOutcome.ok, false);
+    if (!lateCancelOutcome.ok) {
+      assert.equal(lateCancelOutcome.aborted, true);
+    }
+    assert.equal(lateCancelSession.getMessages().length, 0);
+    assert.equal(lateCancelSession.getEvents().at(-1)?.type, "turn_failed");
+    await lateCancelMgr.close();
+
+    // 5. Crash recovery preserves interrupted turnId and does NOT leak auto-derived title
+    const crashDbPath = path.join(tmpDir, "crash.db");
+    const deadPid = 999_999;
+    const crashedStore = new SqliteSessionStore(crashDbPath, {
+      ownerPid: deadPid,
+      isProcessAlive: (pid) => pid === deadPid,
+    });
+    const hungProvider: LLMProvider = {
+      id: "hung",
+      async *streamTurn(req) {
+        req.signal?.throwIfAborted();
+        await new Promise<void>((_, reject) => {
+          req.signal?.addEventListener("abort", () => reject(req.signal?.reason), {
+            once: true,
+          });
+        });
+      },
+    };
+    const crashedMgr = new SessionManager({
+      store: crashedStore,
+      resolveProvider: () => hungProvider,
+      createTools: () => ({ tools: [], deferredHint: "" }),
+    });
+    const crashedSession = crashedMgr.createSession({
+      provider: hungProvider,
+      model: "m",
+      cwd: tmpDir,
+    });
+    // Start a real turn so beginRun writes status='running', owner_pid, active_turn_id, user_message
+    const interruptedTurn = crashedSession.sendMessage("interrupted first prompt");
+    // Simulate hard process death by closing the underlying DB directly before recovery
+    const firstEvt = crashedStore.getEvents(crashedSession.id)[0];
+    assert.equal(firstEvt?.type, "user_message");
+    const expectedTurnId = firstEvt?.type === "user_message" ? firstEvt.turnId : "";
+    assert.ok(expectedTurnId.startsWith("turn_"));
+
+    // Open a new manager that sees deadPid as dead -> should recover with exact turnId
+    const postCrashStore = new SqliteSessionStore(crashDbPath, {
+      isProcessAlive: () => false,
+    });
+    const postCrashMgr = new SessionManager({
+      store: postCrashStore,
+      resolveProvider: () => hungProvider,
+      createTools: () => ({ tools: [], deferredHint: "" }),
+    });
+    assert.equal(postCrashMgr.recoveredInterruptedCount, 1);
+    const recoveredSession = postCrashMgr.getSession(crashedSession.id);
+    assert.ok(recoveredSession);
+    assert.equal(recoveredSession.getRecord().status, "idle");
+    assert.equal(
+      recoveredSession.getRecord().title,
+      "New session",
+      "Auto-derived title must NOT survive a first-turn crash",
+    );
+    assert.equal(recoveredSession.getMessages().length, 0);
+    const recoveredLastEvt = recoveredSession.getEvents().at(-1);
+    assert.equal(recoveredLastEvt?.type, "turn_failed");
+    if (recoveredLastEvt?.type === "turn_failed") {
+      assert.equal(
+        recoveredLastEvt.turnId,
+        expectedTurnId,
+        "Recovery turn_failed must preserve the interrupted turn's turnId",
+      );
+    }
+    await postCrashMgr.close();
+    // Clean up the simulated crashed manager's dangling promise
+    crashedSession.cancel();
+    await interruptedTurn.catch(() => undefined);
+    await crashedMgr.close();
+
+    // 6. Chained turn started inside `turn_completed` remains cancellable
+    let turnIndex = 0;
+    const chainProvider: LLMProvider = {
+      id: "chain",
+      async *streamTurn(req) {
+        if (turnIndex++ === 0) {
+          yield {
+            type: "response_complete",
+            assistantMessage: { role: "assistant", text: "first done", toolCalls: [] },
+            stopReason: "end_turn",
+            usage: ZERO_USAGE,
+          };
+          return;
+        }
+        req.signal?.throwIfAborted();
+        await new Promise<void>((_, reject) => {
+          req.signal?.addEventListener("abort", () => reject(req.signal?.reason), {
+            once: true,
+          });
+        });
+      },
+    };
+    const chainMgr = new SessionManager({
+      store: new InMemorySessionStore(),
+      resolveProvider: () => chainProvider,
+      createTools: () => ({ tools: [], deferredHint: "" }),
+    });
+    const chainSession = chainMgr.createSession({
+      provider: chainProvider,
+      model: "m",
+      cwd: tmpDir,
+    });
+    let chainedTurnPromise: Promise<unknown> | undefined;
+    const stopChainSub = chainSession.subscribe((e) => {
+      if (e.type === "turn_completed") {
+        stopChainSub();
+        chainedTurnPromise = chainSession.sendMessage("chained second turn");
+      }
+    });
+    const firstChainOutcome = await chainSession.sendMessage("first turn");
+    assert.equal(firstChainOutcome.ok, true);
+    assert.ok(chainedTurnPromise, "Chained turn should have started from turn_completed");
+    assert.equal(chainSession.isRunning, true);
+    assert.equal(
+      chainSession.cancel(),
+      true,
+      "Chained turn started inside turn_completed must remain cancellable",
+    );
+    const secondChainOutcome = (await chainedTurnPromise) as { ok: boolean; aborted?: boolean };
+    assert.equal(secondChainOutcome.ok, false);
+    assert.equal(secondChainOutcome.aborted, true);
+    await chainMgr.close();
+
+    // 7. `await manager.close()` while a turn is active cleanly persists rollback before closing SQLite
+    const shutdownDbPath = path.join(tmpDir, "shutdown.db");
+    const shutdownStore = new SqliteSessionStore(shutdownDbPath);
+    const shutdownMgr = new SessionManager({
+      store: shutdownStore,
+      resolveProvider: () => hungProvider,
+      createTools: () => ({ tools: [], deferredHint: "" }),
+    });
+    const shutdownSession = shutdownMgr.createSession({
+      provider: hungProvider,
+      model: "m",
+      cwd: tmpDir,
+    });
+    const shutdownTurn = shutdownSession.sendMessage("running during shutdown");
+    await shutdownMgr.close();
+    const shutdownOutcome = await shutdownTurn;
+    assert.equal(shutdownOutcome.ok, false);
+    if (!shutdownOutcome.ok) {
+      assert.equal(shutdownOutcome.aborted, true);
+    }
+
+    const verifyClosedStore = new SqliteSessionStore(shutdownDbPath);
+    const verifyClosedMgr = new SessionManager({
+      store: verifyClosedStore,
+      resolveProvider: () => hungProvider,
+    });
+    assert.equal(
+      verifyClosedMgr.recoveredInterruptedCount,
+      0,
+      "Graceful close() must persist idle rollback before closing SQLite",
+    );
+    const reopened = verifyClosedStore.getSession(shutdownSession.id);
+    assert.ok(reopened);
+    assert.equal(reopened.record.status, "idle");
+    assert.equal(
+      verifyClosedStore.getEvents(shutdownSession.id).at(-1)?.type,
+      "turn_failed",
+    );
+    await verifyClosedMgr.close();
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+
+  console.log("PASS: session hardening regressions (multi-CLI lock, atomic commits, rollback, shutdown)");
+}
+
 await verifyToolCallAndErrorRecovery();
 await verifyMaxIterationsCap();
 await verifyMidConversationProviderSwitch();
@@ -1011,3 +1954,7 @@ await verifyCoreFileTools();
 verifyChalkRenderer();
 await verifyAbortAndAtomicRollback();
 await verifyContextTrackingAndCompaction();
+await verifyToolContextAndSignalAbort();
+await verifyHybridSqliteStoreAndRestartSurvival();
+await verifyParallelSessionsAndCrashRecovery();
+await verifySessionHardeningRegressions();
