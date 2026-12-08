@@ -28,13 +28,16 @@ flowchart TD
 ```
 
 ### Stage 1 — Observation Masking (Default, Zero LLM Cost)
-In coding harnesses, 70–90% of context bloat comes from stale `read_file`, `grep`, and `git_diff` outputs whose signal was already distilled in the assistant's subsequent reply.
+In coding harnesses, 70–90% of context bloat comes from stale `read_file`, `grep`, `bash`, and image tool outputs whose signal was already distilled in the assistant's subsequent reply.
 
-Stage 1 (`maskToolOutputs`) replaces bulky tool outputs with clean 1-line stubs while preserving exact `toolCallId` pairing required by Anthropic and OpenAI:
+Stage 1 (`maskToolOutputs`) replaces bulky text tool outputs **and** older multimodal image outputs with clean 1-line stubs while preserving exact `toolCallId` pairing required by Anthropic and OpenAI:
 
 ```text
 [cleared: read_file("src/loop.ts") — 162 lines, 4,820 chars; re-run tool if exact output is needed]
+[cleared: read_file("assets/diagram.png") — 1 image (image/png, 48.2 KB); re-run tool if exact output is needed]
 ```
+
+Vision blocks use a realistic vision token heuristic (`IMAGE_TOKEN_ESTIMATE = 1,600` tokens per image, rather than `base64.length / 4`) so reading a screenshot never falsely triggers emergency compaction, while Stage 1 masking ensures old base64 payloads are dropped cleanly once no longer needed. Stage 2 summarization also strips base64 via `formatToolOutputText()` before calling the summary model.
 
 - **Auto-compaction** keeps the latest 2 `tool_results` turns intact (`keepRecentToolMessages: 2`) so an in-flight multi-step tool chain doesn't lose what it just read.
 - **Manual `/compact`** clears all interim tool outputs (`keepRecentToolMessages: 0`) and stops immediately if context is comfortably below target.

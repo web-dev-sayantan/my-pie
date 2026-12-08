@@ -5,7 +5,9 @@ import path from "node:path";
 import { z } from "zod";
 import {
   ContextTracker,
+  IMAGE_TOKEN_ESTIMATE,
   compactMessages,
+  estimateToolOutputTokens,
   findSafeSplitIndex,
   maskToolOutputs,
   parseCompactArgs,
@@ -21,14 +23,21 @@ import {
   SqliteSessionStore,
   type SessionEvent,
 } from "./store.js";
-import { ToolRegistry } from "./tool-registry.js";
-import { createCoreTools, createStarterTools, defineTool } from "./tools.js";
-import type {
-  LLMProvider,
-  LoopEvent,
-  Message,
-  ModelTurnRequest,
-  ProviderStreamEvent,
+import { ToolRegistry, createDefaultToolRegistry } from "./tool-registry.js";
+import {
+  MAX_BASH_OUTPUT_CHARS,
+  createCoreTools,
+  defineTool,
+  detectImageMediaType,
+} from "./tools.js";
+import {
+  formatToolOutputText,
+  type LLMProvider,
+  type LoopEvent,
+  type Message,
+  type ModelTurnRequest,
+  type ProviderStreamEvent,
+  type ToolContentBlock,
 } from "./types.js";
 import { createChalkRenderer } from "./ui/chalk-renderer.js";
 
@@ -81,7 +90,7 @@ async function verifyToolCallAndErrorRecovery() {
           role: "assistant",
           text: "Let me check the workspace.",
           toolCalls: [
-            { id: "call_1", name: "list_files", input: { path: "." } },
+            { id: "call_1", name: "read_file", input: { path: "package.json" } },
             {
               id: "call_2",
               name: "read_file",
@@ -112,7 +121,7 @@ async function verifyToolCallAndErrorRecovery() {
     model: "mock-model",
     system: "test",
     messages,
-    tools: createStarterTools(process.cwd()),
+    tools: createCoreTools(process.cwd()),
   })) {
     events.push(event);
   }
@@ -124,7 +133,9 @@ async function verifyToolCallAndErrorRecovery() {
   assert.equal(toolResultMsg?.role, "tool_results");
   if (toolResultMsg?.role === "tool_results") {
     assert.equal(toolResultMsg.results[0]?.isError, false);
-    assert.ok(toolResultMsg.results[0]?.output.includes("package.json"));
+    assert.ok(
+      formatToolOutputText(toolResultMsg.results[0]!.output).includes('"my-pie"'),
+    );
     assert.equal(toolResultMsg.results[1]?.isError, true);
   }
 
@@ -144,7 +155,9 @@ async function verifyMaxIterationsCap() {
       assistantMessage: {
         role: "assistant",
         text: "",
-        toolCalls: [{ id: "call_loop", name: "list_files", input: {} }],
+        toolCalls: [
+          { id: "call_loop", name: "read_file", input: { path: "package.json" } },
+        ],
       },
       stopReason: "tool_use",
       usage: ZERO_USAGE,
@@ -159,7 +172,7 @@ async function verifyMaxIterationsCap() {
     model: "mock-model",
     system: "test",
     messages: [{ role: "user", content: "loop forever" }],
-    tools: createStarterTools(process.cwd()),
+    tools: createCoreTools(process.cwd()),
     maxIterations: 2,
   })) {
     events.push(event);
@@ -223,21 +236,21 @@ async function verifyMidConversationProviderSwitch() {
 }
 
 function verifyAnthropicPromptCaching() {
-  const tools = createStarterTools(process.cwd());
+  const tools = createCoreTools(process.cwd());
   const sampleMessages: Message[] = [
-    { role: "user", content: "List files" },
+    { role: "user", content: "Read package.json" },
     {
       role: "assistant",
       text: "",
-      toolCalls: [{ id: "call_1", name: "list_files", input: { path: "." } }],
+      toolCalls: [{ id: "call_1", name: "read_file", input: { path: "package.json" } }],
     },
     {
       role: "tool_results",
       results: [
         {
           toolCallId: "call_1",
-          name: "list_files",
-          output: "package.json",
+          name: "read_file",
+          output: '{"name":"my-pie"}',
           isError: false,
         },
       ],
@@ -293,21 +306,21 @@ function verifyAnthropicPromptCaching() {
 }
 
 function verifyOpenAICompatibleAndOpenRouterCaching() {
-  const tools = createStarterTools(process.cwd());
+  const tools = createCoreTools(process.cwd());
   const sampleMessages: Message[] = [
-    { role: "user", content: "List files" },
+    { role: "user", content: "Read package.json" },
     {
       role: "assistant",
       text: "",
-      toolCalls: [{ id: "call_1", name: "list_files", input: { path: "." } }],
+      toolCalls: [{ id: "call_1", name: "read_file", input: { path: "package.json" } }],
     },
     {
       role: "tool_results",
       results: [
         {
           toolCallId: "call_1",
-          name: "list_files",
-          output: "package.json",
+          name: "read_file",
+          output: '{"name":"my-pie"}',
           isError: false,
         },
       ],
@@ -459,7 +472,11 @@ async function verifyHybridDeferredToolsPreserveCache() {
   const searchResults = messages[2];
   assert.equal(searchResults?.role, "tool_results");
   if (searchResults?.role === "tool_results") {
-    assert.ok(searchResults.results[0]?.output.includes('"name": "add_numbers"'));
+    assert.ok(
+      formatToolOutputText(searchResults.results[0]!.output).includes(
+        '"name": "add_numbers"',
+      ),
+    );
   }
 
   const callResults = messages[4];
@@ -512,7 +529,9 @@ async function verifyCoreFileTools() {
       },
       ctx,
     );
-    assert.ok(grepResult.includes("notes/hello.txt:2: BETA_EDITED"));
+    assert.ok(
+      formatToolOutputText(grepResult).includes("notes/hello.txt:2: BETA_EDITED"),
+    );
 
     await assert.rejects(
       async () =>
@@ -678,7 +697,7 @@ async function verifyAbortAndAtomicRollback() {
           assistantMessage: {
             role: "assistant",
             text: "",
-            toolCalls: [{ id: "c1", name: "list_files", input: { path: "." } }],
+            toolCalls: [{ id: "c1", name: "read_file", input: { path: "package.json" } }],
           },
           stopReason: "tool_use",
           usage: ZERO_USAGE,
@@ -695,7 +714,7 @@ async function verifyAbortAndAtomicRollback() {
       model: "mock",
       system: "sys",
       messages,
-      tools: createStarterTools(process.cwd()),
+      tools: createCoreTools(process.cwd()),
     })) {
       // consume
     }
@@ -755,7 +774,12 @@ async function verifyContextTrackingAndCompaction() {
   const firstToolRes = maskedAuto.messages[2];
   assert.equal(firstToolRes?.role, "tool_results");
   if (firstToolRes?.role === "tool_results") {
-    assert.ok(firstToolRes.results[0]?.output.startsWith('[cleared: read_file("src/a.ts")'));
+    assert.ok(
+      typeof firstToolRes.results[0]?.output === "string" &&
+        firstToolRes.results[0].output.startsWith(
+          '[cleared: read_file("src/a.ts")',
+        ),
+    );
     assert.equal(firstToolRes.results[0]?.toolCallId, "t1");
   }
   const latestToolRes = maskedAuto.messages[6];
@@ -1340,7 +1364,11 @@ async function verifyHybridSqliteStoreAndRestartSurvival() {
     const restoredToolMsg = resumed.getMessages()[2];
     assert.equal(restoredToolMsg?.role, "tool_results");
     if (restoredToolMsg?.role === "tool_results") {
-      assert.ok(restoredToolMsg.results[0]?.output.includes("line 40:"));
+      assert.ok(
+        formatToolOutputText(restoredToolMsg.results[0]!.output).includes(
+          "line 40:",
+        ),
+      );
     }
 
     // Verify race-free `subscribe({ afterSeq })` replays missed events + live events
@@ -1944,6 +1972,901 @@ async function verifySessionHardeningRegressions() {
   console.log("PASS: session hardening regressions (multi-CLI lock, atomic commits, rollback, shutdown)");
 }
 
+// Minimal valid 1x1 PNG (67 bytes)
+const TINY_PNG_BASE64 =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+const TINY_PNG_BYTES = Buffer.from(TINY_PNG_BASE64, "base64");
+const TINY_JPEG_BYTES = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46]);
+const TINY_GIF_BYTES = Buffer.from("GIF89a\x01\x00\x01\x00\x00\x00\x00;", "binary");
+const TINY_WEBP_BYTES = Buffer.from("RIFF\x10\x00\x00\x00WEBPVP8 \x04\x00\x00\x00", "binary");
+
+async function verifyFiveToolCoreSurfaceAndSymlinkContainment() {
+  // 1. Default registry exposes strictly the 5 minimal tools (no list_files, no git_*, no meta-tools)
+  const defaultRegistry = createDefaultToolRegistry();
+  const defaultNames = defaultRegistry.toLoopTools().map((t) => t.name);
+  assert.deepEqual(defaultNames, [
+    "read_file",
+    "write_file",
+    "edit_file",
+    "grep",
+    "bash",
+  ]);
+  assert.equal(defaultRegistry.deferredSummary(), "");
+
+  const outerDir = await fs.mkdtemp(path.join(os.tmpdir(), "my-pie-5tool-"));
+  const workspaceDir = path.join(outerDir, "workspace");
+  const secretPath = path.join(outerDir, "secret.txt");
+  await fs.mkdir(workspaceDir, { recursive: true });
+  await fs.writeFile(secretPath, "TOP_SECRET_OUTSIDE", "utf8");
+
+  try {
+    const tools = createCoreTools();
+    const byName = new Map(tools.map((t) => [t.name, t]));
+    const ctx = { cwd: workspaceDir };
+
+    // 2. read_file offset/limit line slicing + EOF handling + directory rejection
+    await byName.get("write_file")!.execute(
+      {
+        path: "lines.txt",
+        content: "one\ntwo\nthree\nfour\nfive\n",
+      },
+      ctx,
+    );
+    const sliced = await byName
+      .get("read_file")!
+      .execute({ path: "lines.txt", offset: 2, limit: 2 }, ctx);
+    assert.equal(sliced, "[Lines 2-3 of 5]\ntwo\nthree");
+
+    const pastEof = await byName
+      .get("read_file")!
+      .execute({ path: "lines.txt", offset: 10, limit: 5 }, ctx);
+    assert.ok(
+      typeof pastEof === "string" && pastEof.includes("past EOF"),
+      "Offset past EOF should report line count cleanly",
+    );
+
+    await assert.rejects(
+      async () => byName.get("read_file")!.execute({ path: "." }, ctx),
+      /is a directory/,
+    );
+
+    // 3. Large text truncation hints offset/limit
+    const bigText = Array.from(
+      { length: 1200 },
+      (_, i) => `row-${i + 1}: ${"x".repeat(25)}`,
+    ).join("\n");
+    await byName
+      .get("write_file")!
+      .execute({ path: "big.txt", content: bigText }, ctx);
+    const truncated = await byName
+      .get("read_file")!
+      .execute({ path: "big.txt" }, ctx);
+    assert.ok(
+      typeof truncated === "string" &&
+        truncated.includes("pass offset and limit"),
+    );
+
+    // 4. Symlink escape rejected across read_file, write_file, edit_file, bash.cwd
+    const escapedFileLink = path.join(workspaceDir, "escape.txt");
+    await fs.symlink(secretPath, escapedFileLink);
+    const escapedDirLink = path.join(workspaceDir, "escape-dir");
+    await fs.symlink(outerDir, escapedDirLink);
+
+    await assert.rejects(
+      async () => byName.get("read_file")!.execute({ path: "escape.txt" }, ctx),
+      /escapes workspace root via symlink/,
+    );
+    await assert.rejects(
+      async () =>
+        byName
+          .get("write_file")!
+          .execute({ path: "escape.txt", content: "pwned" }, ctx),
+      /escapes workspace root via symlink/,
+    );
+    await assert.rejects(
+      async () =>
+        byName
+          .get("write_file")!
+          .execute({ path: "escape-dir/new.txt", content: "pwned" }, ctx),
+      /escapes workspace root via symlink/,
+    );
+    await assert.rejects(
+      async () =>
+        byName.get("edit_file")!.execute(
+          {
+            path: "escape.txt",
+            target: "TOP_SECRET",
+            replacement: "NOPE",
+            replaceAll: false,
+          },
+          ctx,
+        ),
+      /escapes workspace root via symlink/,
+    );
+    await assert.rejects(
+      async () =>
+        byName
+          .get("bash")!
+          .execute({ command: "pwd", cwd: "escape-dir" }, ctx),
+      /escapes workspace root via symlink/,
+    );
+    // Secret file must remain completely untouched
+    assert.equal(await fs.readFile(secretPath, "utf8"), "TOP_SECRET_OUTSIDE");
+
+    // Valid relative symlink staying inside workspace must still work (including on macOS /var -> /private/var)
+    await fs.symlink("./lines.txt", path.join(workspaceDir, "lines-link.txt"));
+    await byName
+      .get("write_file")!
+      .execute({ path: "lines-link.txt", content: "one\ntwo\nthree\nfour\nfive\n" }, ctx);
+    assert.equal(
+      await byName.get("read_file")!.execute({ path: "lines-link.txt", offset: 1, limit: 1 }, ctx),
+      "[Lines 1-1 of 5]\none",
+    );
+
+    // 5. Symlink cycle must not hang grep
+    await fs.symlink(workspaceDir, path.join(workspaceDir, "self-loop"));
+    const grepRes = await byName
+      .get("grep")!
+      .execute({ query: "three", path: ".", caseSensitive: false }, ctx);
+    assert.ok(formatToolOutputText(grepRes).includes("lines.txt:3: three"));
+
+    // 6. edit_file rejects identical target/replacement and binary files
+    await assert.rejects(
+      async () =>
+        byName.get("edit_file")!.execute(
+          {
+            path: "lines.txt",
+            target: "two",
+            replacement: "two",
+            replaceAll: false,
+          },
+          ctx,
+        ),
+      /identical/,
+    );
+    await fs.writeFile(
+      path.join(workspaceDir, "bin.dat"),
+      Buffer.from([0x01, 0x00, 0x02, 0x03]),
+    );
+    await assert.rejects(
+      async () =>
+        byName.get("read_file")!.execute({ path: "bin.dat" }, ctx),
+      /binary file/,
+    );
+    await assert.rejects(
+      async () =>
+        byName.get("edit_file")!.execute(
+          { path: "bin.dat", target: "a", replacement: "b", replaceAll: false },
+          ctx,
+        ),
+      /binary file/,
+    );
+
+    // 7. Pre-aborted signal re-throws before mutating disk
+    const aborted = new AbortController();
+    aborted.abort(new Error("Pre-aborted write"));
+    await assert.rejects(
+      async () =>
+        byName
+          .get("write_file")!
+          .execute(
+            { path: "never-written.txt", content: "nope" },
+            { cwd: workspaceDir, signal: aborted.signal },
+          ),
+      /Pre-aborted write/,
+    );
+    await assert.rejects(
+      async () => fs.stat(path.join(workspaceDir, "never-written.txt")),
+    );
+  } finally {
+    await fs.rm(outerDir, { recursive: true, force: true });
+  }
+
+  console.log(
+    "PASS: 5-tool core surface, read_file line slicing, symlink containment & pre-write abort",
+  );
+}
+
+async function verifyMultimodalReadFileProvidersCompactionAndPersistence() {
+  // 1. Magic-byte detection across PNG, JPEG, GIF, WebP and non-image bytes
+  assert.equal(detectImageMediaType(TINY_PNG_BYTES), "image/png");
+  assert.equal(detectImageMediaType(TINY_JPEG_BYTES), "image/jpeg");
+  assert.equal(detectImageMediaType(TINY_GIF_BYTES), "image/gif");
+  assert.equal(detectImageMediaType(TINY_WEBP_BYTES), "image/webp");
+  assert.equal(detectImageMediaType(Buffer.from("<html>404</html>")), null);
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "my-pie-mm-"));
+  const workDir = path.join(tmpDir, "workspace");
+  const dbPath = path.join(tmpDir, "sessions.db");
+  await fs.mkdir(path.join(workDir, "assets"), { recursive: true });
+  await fs.writeFile(path.join(workDir, "assets/pixel.png"), TINY_PNG_BYTES);
+  await fs.writeFile(path.join(workDir, "assets/photo.jpg"), TINY_JPEG_BYTES);
+  await fs.writeFile(path.join(workDir, "assets/anim.gif"), TINY_GIF_BYTES);
+  await fs.writeFile(path.join(workDir, "assets/card.webp"), TINY_WEBP_BYTES);
+  await fs.writeFile(
+    path.join(workDir, "assets/spoofed-text.png"),
+    "<html>Not actually a PNG</html>",
+    "utf8",
+  );
+  await fs.writeFile(
+    path.join(workDir, "assets/corrupt-bin.png"),
+    Buffer.from([0xde, 0xad, 0x00, 0xbe, 0xef]),
+  );
+  // Oversized PNG header (> 5 MB)
+  const oversizedPng = Buffer.alloc(5 * 1024 * 1024 + 64);
+  TINY_PNG_BYTES.copy(oversizedPng, 0);
+  await fs.writeFile(path.join(workDir, "assets/huge.png"), oversizedPng);
+
+  try {
+    const tools = createCoreTools();
+    const readFile = tools.find((t) => t.name === "read_file")!;
+    const ctx = { cwd: workDir };
+
+    // 2. Multimodal image read for PNG/JPEG/GIF/WebP
+    const pngOutput = await readFile.execute({ path: "assets/pixel.png" }, ctx);
+    assert.ok(Array.isArray(pngOutput), "PNG read_file must return ToolContentBlock[]");
+    assert.equal(pngOutput.length, 2);
+    assert.equal(pngOutput[0]?.type, "text");
+    assert.equal(pngOutput[1]?.type, "image");
+    if (pngOutput[1]?.type === "image") {
+      assert.equal(pngOutput[1].mediaType, "image/png");
+      assert.equal(pngOutput[1].data, TINY_PNG_BASE64);
+      assert.equal(pngOutput[1].byteLength, TINY_PNG_BYTES.length);
+      assert.equal(pngOutput[1].path, "assets/pixel.png");
+    }
+
+    for (const [rel, expectedMime] of [
+      ["assets/photo.jpg", "image/jpeg"],
+      ["assets/anim.gif", "image/gif"],
+      ["assets/card.webp", "image/webp"],
+    ] as const) {
+      const out = await readFile.execute({ path: rel }, ctx);
+      assert.ok(Array.isArray(out));
+      const imgBlock = out.find((b) => b.type === "image");
+      assert.ok(imgBlock && imgBlock.type === "image");
+      assert.equal(imgBlock.mediaType, expectedMime);
+    }
+
+    // 3. Spoofed `.png` with plain text must NOT emit an image block
+    const spoofed = await readFile.execute(
+      { path: "assets/spoofed-text.png" },
+      ctx,
+    );
+    assert.equal(typeof spoofed, "string");
+    assert.equal(spoofed, "<html>Not actually a PNG</html>");
+
+    // 4. Corrupt binary `.png` & oversized PNG rejected cleanly
+    await assert.rejects(
+      async () => readFile.execute({ path: "assets/corrupt-bin.png" }, ctx),
+      /binary file/,
+    );
+    await assert.rejects(
+      async () => readFile.execute({ path: "assets/huge.png" }, ctx),
+      /exceeding the .* limit/,
+    );
+
+    // 5. Wire translation: Anthropic native image block + 3-breakpoint prompt caching
+    const multiToolMessages: Message[] = [
+      { role: "user", content: "Inspect the pixel and check notes" },
+      {
+        role: "assistant",
+        text: "",
+        toolCalls: [
+          { id: "c_img", name: "read_file", input: { path: "assets/pixel.png" } },
+          { id: "c_txt", name: "read_file", input: { path: "assets/spoofed-text.png" } },
+        ],
+      },
+      {
+        role: "tool_results",
+        results: [
+          { toolCallId: "c_img", name: "read_file", output: pngOutput, isError: false },
+          {
+            toolCallId: "c_txt",
+            name: "read_file",
+            output: "<html>Not actually a PNG</html>",
+            isError: false,
+          },
+        ],
+      },
+    ];
+
+    const anthropicReq = buildAnthropicRequest({
+      model: "claude-sonnet-4-5",
+      system: "sys",
+      messages: multiToolMessages,
+      tools,
+      maxTokens: 1024,
+      promptCaching: true,
+    });
+    const anthLastMsg = anthropicReq.messages.at(-1);
+    assert.equal(anthLastMsg?.role, "user");
+    assert.ok(Array.isArray(anthLastMsg?.content));
+    const imgToolResult = anthLastMsg.content[0];
+    assert.ok(imgToolResult && imgToolResult.type === "tool_result");
+    assert.ok(Array.isArray(imgToolResult.content));
+    const anthImageBlock = imgToolResult.content.find((b) => b.type === "image");
+    assert.ok(anthImageBlock && anthImageBlock.type === "image");
+    assert.deepEqual(anthImageBlock.source, {
+      type: "base64",
+      media_type: "image/png",
+      data: TINY_PNG_BASE64,
+    });
+    const anthLastBlock = anthLastMsg.content.at(-1);
+    assert.deepEqual(
+      anthLastBlock && "cache_control" in anthLastBlock
+        ? anthLastBlock.cache_control
+        : undefined,
+      { type: "ephemeral" },
+    );
+
+    // 6. Wire translation: OpenAI Chat Completions emits contiguous text-only `role: "tool"`
+    //    messages followed by ONE synthetic `role: "user"` message with `image_url` + trailing text.
+    const openaiReq = buildOpenAIRequest(
+      {
+        model: "anthropic/claude-sonnet-4.5",
+        system: "sys",
+        messages: multiToolMessages,
+        tools,
+        maxTokens: 1024,
+        promptCaching: true,
+      },
+      { explicitCacheControl: true },
+    );
+    // Expected roles: system, user, assistant, tool (c_img), tool (c_txt), synthetic user (image_url + cached text)
+    assert.deepEqual(
+      openaiReq.messages.map((m) => m.role),
+      ["system", "user", "assistant", "tool", "tool", "user"],
+    );
+    const toolMsg0 = openaiReq.messages[3];
+    const toolMsg1 = openaiReq.messages[4];
+    assert.equal(typeof toolMsg0?.content, "string");
+    assert.equal(typeof toolMsg1?.content, "string");
+    assert.equal(
+      String(toolMsg0?.content).includes(TINY_PNG_BASE64),
+      false,
+      "role:tool must not dump raw base64",
+    );
+    const synthUser = openaiReq.messages[5];
+    assert.equal(synthUser?.role, "user");
+    assert.ok(Array.isArray(synthUser?.content));
+    assert.equal(synthUser.content[0]?.type, "image_url");
+    assert.equal(
+      synthUser.content[0]?.type === "image_url"
+        ? synthUser.content[0].image_url.url
+        : "",
+      `data:image/png;base64,${TINY_PNG_BASE64}`,
+    );
+    const trailingText = synthUser.content.at(-1);
+    assert.equal(trailingText?.type, "text");
+    assert.equal(
+      JSON.stringify(trailingText).includes('"type":"ephemeral"'),
+      true,
+      "OpenRouter explicit cache_control must sit on trailing text part after image_url",
+    );
+
+    // 7. Vision token heuristic & Stage 1/2 compaction safety
+    const largeFakeImageBlocks: ToolContentBlock[] = [
+      { type: "text", text: "Read image big.png (image/png, 900 KB)" },
+      {
+        type: "image",
+        mediaType: "image/png",
+        data: "A".repeat(1_200_000), // Would be 300k tokens if naively divided by 4!
+        byteLength: 900_000,
+        path: "big.png",
+      },
+    ];
+    const imgTokens = estimateToolOutputTokens(largeFakeImageBlocks);
+    assert.ok(
+      imgTokens >= IMAGE_TOKEN_ESTIMATE && imgTokens < IMAGE_TOKEN_ESTIMATE + 50,
+      `Image token estimate must use vision heuristic (~${IMAGE_TOKEN_ESTIMATE}), got ${imgTokens}`,
+    );
+
+    const compactHistory: Message[] = [
+      { role: "user", content: "Look at pixel.png" },
+      {
+        role: "assistant",
+        text: "",
+        toolCalls: [{ id: "img_1", name: "read_file", input: { path: "assets/pixel.png" } }],
+      },
+      {
+        role: "tool_results",
+        results: [
+          { toolCallId: "img_1", name: "read_file", output: pngOutput, isError: false },
+        ],
+      },
+      { role: "assistant", text: "It is a 1x1 black pixel.", toolCalls: [] },
+      { role: "user", content: "Now continue." },
+    ];
+    // Stage 1 clears old image even though its caption text is short (< 120 chars)
+    const masked = maskToolOutputs(compactHistory, { keepRecentToolMessages: 0 });
+    assert.equal(masked.clearedCount, 1);
+    const clearedMsg = masked.messages[2];
+    assert.equal(clearedMsg?.role, "tool_results");
+    if (clearedMsg?.role === "tool_results") {
+      assert.equal(typeof clearedMsg.results[0]?.output, "string");
+      assert.ok(
+        String(clearedMsg.results[0]?.output).startsWith(
+          '[cleared: read_file("assets/pixel.png") — 1 image (image/png,',
+        ),
+      );
+    }
+
+    // Stage 2 summarization must never pass raw base64 into the summary prompt
+    const summaryPrompts: string[] = [];
+    const summaryProvider: LLMProvider = {
+      id: "mock-summary-mm",
+      async *streamTurn(req) {
+        summaryPrompts.push(JSON.stringify(req.messages));
+        yield {
+          type: "response_complete",
+          assistantMessage: { role: "assistant", text: "Compact summary.", toolCalls: [] },
+          stopReason: "end_turn",
+          usage: ZERO_USAGE,
+        };
+      },
+    };
+    await compactMessages({
+      provider: summaryProvider,
+      model: "mock",
+      system: "sys",
+      tools: [],
+      messages: compactHistory,
+      limitTokens: 2000,
+      keepRecentToolMessages: 1, // Keep image unmasked into Stage 2 to verify Stage 2 serialization too
+      forceSummarize: true,
+    });
+    assert.equal(summaryPrompts.length, 1);
+    assert.equal(
+      summaryPrompts[0]!.includes(TINY_PNG_BASE64),
+      false,
+      "Stage 2 summary prompt must never include raw base64 image data",
+    );
+
+    // 8. End-to-end SQLite session persistence + event-log hygiene (zero base64 in session_events)
+    const { provider: liveMock } = createMockProvider("mock-mm-session", [
+      [
+        {
+          type: "response_complete",
+          assistantMessage: {
+            role: "assistant",
+            text: "",
+            toolCalls: [
+              { id: "mm_1", name: "read_file", input: { path: "assets/pixel.png" } },
+            ],
+          },
+          stopReason: "tool_use",
+          usage: ZERO_USAGE,
+        },
+      ],
+      [
+        {
+          type: "response_complete",
+          assistantMessage: {
+            role: "assistant",
+            text: "Saw the PNG image.",
+            toolCalls: [],
+          },
+          stopReason: "end_turn",
+          usage: ZERO_USAGE,
+        },
+      ],
+    ]);
+
+    const store1 = new SqliteSessionStore(dbPath);
+    const manager1 = new SessionManager({
+      store: store1,
+      resolveProvider: () => liveMock,
+    });
+    const session1 = manager1.createSession({
+      provider: liveMock,
+      model: "mock",
+      cwd: workDir,
+    });
+    const renderedOut: string[] = [];
+    const renderer = createChalkRenderer({
+      out: { write: (s) => renderedOut.push(s) },
+      err: { write: () => {} },
+    });
+    session1.subscribe((e) => {
+      if (e.type === "tool_end") renderer.renderEvent(e);
+    });
+
+    const outcome = await session1.sendMessage("Read assets/pixel.png");
+    assert.equal(outcome.ok, true);
+    const sessionId = session1.id;
+
+    // Verify ChalkRenderer printed readable summary and NOT base64
+    const rendered = renderedOut.join("");
+    assert.ok(rendered.includes("Read image assets/pixel.png"));
+    assert.equal(rendered.includes(TINY_PNG_BASE64), false);
+
+    // Verify SQLite event log has attachments metadata and ZERO raw base64
+    const events = store1.getEvents(sessionId);
+    const toolEndEv = events.find((e) => e.type === "tool_end");
+    assert.ok(toolEndEv && toolEndEv.type === "tool_end");
+    assert.equal(toolEndEv.attachments?.length, 1);
+    assert.equal(toolEndEv.attachments?.[0]?.mediaType, "image/png");
+    assert.equal(
+      JSON.stringify(events).includes(TINY_PNG_BASE64),
+      false,
+      "session_events must not duplicate raw base64 payloads",
+    );
+    await manager1.close();
+
+    // Restart from SQLite and confirm full multimodal ToolContentBlock[] survived in state_json
+    const store2 = new SqliteSessionStore(dbPath);
+    const manager2 = new SessionManager({
+      store: store2,
+      resolveProvider: () => liveMock,
+    });
+    const resumed = manager2.getSession(sessionId);
+    assert.ok(resumed);
+    const resumedToolMsg = resumed.getMessages()[2];
+    assert.equal(resumedToolMsg?.role, "tool_results");
+    if (resumedToolMsg?.role === "tool_results") {
+      const out = resumedToolMsg.results[0]?.output;
+      assert.ok(Array.isArray(out));
+      const img = out.find((b) => b.type === "image");
+      assert.ok(img && img.type === "image");
+      assert.equal(img.data, TINY_PNG_BASE64);
+    }
+    await manager2.close();
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+
+  console.log(
+    "PASS: multimodal read_file (magic bytes, Anthropic/OpenAI wire, vision compaction, SQLite hygiene)",
+  );
+}
+
+async function verifyBashToolLifecycleAndAdversarialCases() {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "my-pie-bash-"));
+  const subDir = path.join(tmpDir, "nested");
+  await fs.mkdir(subDir, { recursive: true });
+  const spillFilesToCleanup: string[] = [];
+
+  try {
+    const tools = createCoreTools();
+    const bashTool = tools.find((t) => t.name === "bash")!;
+
+    // 1. Basic execution in ctx.cwd and relative sub-cwd + silent command handling
+    const pwdOut = await bashTool.execute({ command: "pwd -P" }, { cwd: tmpDir });
+    assert.equal(pwdOut, await fs.realpath(tmpDir));
+
+    const nestedOut = await bashTool.execute(
+      { command: "pwd -P", cwd: "nested" },
+      { cwd: tmpDir },
+    );
+    assert.equal(nestedOut, await fs.realpath(subDir));
+
+    const silentOut = await bashTool.execute({ command: "true" }, { cwd: tmpDir });
+    assert.equal(silentOut, "(no output)");
+
+    // 2. Non-zero exit code surfaces as recoverable `isError: true` in runAgentLoop
+    const { provider: errRecoverProvider } = createMockProvider("mock-bash-err", [
+      [
+        {
+          type: "response_complete",
+          assistantMessage: {
+            role: "assistant",
+            text: "",
+            toolCalls: [
+              {
+                id: "b_fail",
+                name: "bash",
+                input: { command: "echo boom-stderr >&2; exit 42" },
+              },
+            ],
+          },
+          stopReason: "tool_use",
+          usage: ZERO_USAGE,
+        },
+      ],
+      [
+        {
+          type: "response_complete",
+          assistantMessage: { role: "assistant", text: "Recovered.", toolCalls: [] },
+          stopReason: "end_turn",
+          usage: ZERO_USAGE,
+        },
+      ],
+    ]);
+    const errMessages: Message[] = [{ role: "user", content: "run failing cmd" }];
+    for await (const _ of runAgentLoop({
+      provider: errRecoverProvider,
+      model: "mock",
+      system: "sys",
+      messages: errMessages,
+      tools,
+      cwd: tmpDir,
+    })) {
+      // consume
+    }
+    const failRes = errMessages[2];
+    assert.equal(failRes?.role, "tool_results");
+    if (failRes?.role === "tool_results") {
+      assert.equal(failRes.results[0]?.isError, true);
+      const txt = formatToolOutputText(failRes.results[0]!.output);
+      assert.ok(txt.includes("code 42") && txt.includes("boom-stderr"));
+    }
+
+    // 3. Pre-aborted signal rejects immediately without spawning command
+    const preAborted = new AbortController();
+    preAborted.abort(new Error("Already cancelled"));
+    await assert.rejects(
+      async () =>
+        bashTool.execute(
+          { command: "touch should-not-exist.txt" },
+          { cwd: tmpDir, signal: preAborted.signal },
+        ),
+      /Already cancelled/,
+    );
+    await assert.rejects(
+      async () => fs.stat(path.join(tmpDir, "should-not-exist.txt")),
+    );
+
+    // 4. Process-group abort kills spawned child processes (no orphans!) & re-throws
+    const pidFile = path.join(tmpDir, "child.pid");
+    const abortCtrl = new AbortController();
+    const startMs = Date.now();
+    const runningPromise = bashTool.execute(
+      {
+        command: `sleep 30 & echo $! > "${pidFile}"; wait`,
+        timeoutMs: 20_000,
+      },
+      { cwd: tmpDir, signal: abortCtrl.signal },
+    );
+
+    // Wait until child PID file is written (bounded poll up to 2s)
+    let childPid = 0;
+    for (let i = 0; i < 40; i++) {
+      try {
+        const raw = (await fs.readFile(pidFile, "utf8")).trim();
+        if (raw && /^\d+$/.test(raw)) {
+          childPid = Number(raw);
+          break;
+        }
+      } catch {
+        // not written yet
+      }
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.ok(childPid > 0, "Expected spawned sleep child PID to be recorded");
+
+    abortCtrl.abort(new Error("User pressed Ctrl+C"));
+    await assert.rejects(
+      async () => await runningPromise,
+      /User pressed Ctrl\+C/,
+    );
+    assert.ok(
+      Date.now() - startMs < 5_000,
+      "Aborted bash command must settle quickly",
+    );
+
+    // Verify the child sleep process itself was killed via process-group signal (ESRCH)
+    let childAlive = true;
+    for (let i = 0; i < 20; i++) {
+      try {
+        process.kill(childPid, 0);
+        await new Promise((r) => setTimeout(r, 25));
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ESRCH") {
+          childAlive = false;
+          break;
+        }
+      }
+    }
+    assert.equal(childAlive, false, `Orphan child PID ${childPid} must be dead after abort`);
+
+    // 5. SIGTERM-trapping process escalates to SIGKILL and settles promptly
+    const trapCtrl = new AbortController();
+    const trapStart = Date.now();
+    const trapPromise = bashTool.execute(
+      {
+        command: "trap '' TERM; sleep 30",
+        timeoutMs: 20_000,
+      },
+      { cwd: tmpDir, signal: trapCtrl.signal },
+    );
+    await new Promise((r) => setTimeout(r, 100));
+    trapCtrl.abort(new Error("Force kill trapped process"));
+    await assert.rejects(
+      async () => await trapPromise,
+      /Force kill trapped process/,
+    );
+    assert.ok(
+      Date.now() - trapStart < 3_000,
+      "SIGTERM-trapping process must be SIGKILL'd cleanly",
+    );
+
+    // 6. Per-command timeout is a RECOVERABLE tool error (NOT an abort) with partial output
+    const { provider: timeoutProvider } = createMockProvider("mock-bash-timeout", [
+      [
+        {
+          type: "response_complete",
+          assistantMessage: {
+            role: "assistant",
+            text: "",
+            toolCalls: [
+              {
+                id: "b_to",
+                name: "bash",
+                input: {
+                  command: "echo PARTIAL_BEFORE_HANG; sleep 10",
+                  timeoutMs: 200,
+                },
+              },
+            ],
+          },
+          stopReason: "tool_use",
+          usage: ZERO_USAGE,
+        },
+      ],
+      [
+        {
+          type: "response_complete",
+          assistantMessage: {
+            role: "assistant",
+            text: "Saw timeout and recovered.",
+            toolCalls: [],
+          },
+          stopReason: "end_turn",
+          usage: ZERO_USAGE,
+        },
+      ],
+    ]);
+    const timeoutMessages: Message[] = [{ role: "user", content: "run slow cmd" }];
+    const turnSignal = new AbortController().signal;
+    for await (const _ of runAgentLoop({
+      provider: timeoutProvider,
+      model: "mock",
+      system: "sys",
+      messages: timeoutMessages,
+      tools,
+      cwd: tmpDir,
+      signal: turnSignal,
+    })) {
+      // consume
+    }
+    assert.equal(turnSignal.aborted, false, "Per-command timeout must not abort parent turn");
+    const toRes = timeoutMessages[2];
+    assert.equal(toRes?.role, "tool_results");
+    if (toRes?.role === "tool_results") {
+      assert.equal(toRes.results[0]?.isError, true);
+      const txt = formatToolOutputText(toRes.results[0]!.output);
+      assert.ok(txt.includes("Command timed out after 200ms"));
+      assert.ok(txt.includes("PARTIAL_BEFORE_HANG"));
+    }
+
+    // 7. Huge output truncates to head+tail and spills full output to temp file
+    const hugeOut = await bashTool.execute(
+      {
+        command: `node -e 'process.stdout.write("HEAD_MARKER\\n"); process.stdout.write("x".repeat(${MAX_BASH_OUTPUT_CHARS + 10_000})); process.stdout.write("\\nTAIL_MARKER\\n")'`,
+      },
+      { cwd: tmpDir },
+    );
+    assert.equal(typeof hugeOut, "string");
+    const hugeText = String(hugeOut);
+    assert.ok(hugeText.includes("HEAD_MARKER"));
+    assert.ok(hugeText.includes("TAIL_MARKER"));
+    const spillMatch = hugeText.match(/saved to (\S+\.log)/);
+    assert.ok(spillMatch?.[1], "Truncated bash output must include spill log path");
+    spillFilesToCleanup.push(spillMatch[1]);
+    const spilledContent = await fs.readFile(spillMatch[1], "utf8");
+    assert.ok(spilledContent.startsWith("HEAD_MARKER\n"));
+    assert.ok(spilledContent.endsWith("\nTAIL_MARKER\n"));
+    assert.ok(spilledContent.length > MAX_BASH_OUTPUT_CHARS + 10_000);
+
+    // 8. Graceful SessionManager.close() while a bash tool is running kills child & rolls back SQLite
+    const closeDbPath = path.join(tmpDir, "close-bash.db");
+    const closePidFile = path.join(tmpDir, "close-bash.pid");
+    let bashStartedResolve: (() => void) | undefined;
+    const bashStarted = new Promise<void>((resolve) => {
+      bashStartedResolve = resolve;
+    });
+    const { provider: closeBashProvider } = createMockProvider("mock-close-bash", [
+      [
+        {
+          type: "response_complete",
+          assistantMessage: {
+            role: "assistant",
+            text: "",
+            toolCalls: [
+              {
+                id: "b_close",
+                name: "bash",
+                input: {
+                  command: `sleep 30 & echo $! > "${closePidFile}"; wait`,
+                  timeoutMs: 25_000,
+                },
+              },
+            ],
+          },
+          stopReason: "tool_use",
+          usage: ZERO_USAGE,
+        },
+      ],
+    ]);
+
+    const closeStore = new SqliteSessionStore(closeDbPath);
+    const closeMgr = new SessionManager({
+      store: closeStore,
+      resolveProvider: () => closeBashProvider,
+    });
+    const closeSession = closeMgr.createSession({
+      provider: closeBashProvider,
+      model: "mock",
+      cwd: tmpDir,
+    });
+    closeSession.subscribe((e) => {
+      if (e.type === "tool_start" && e.name === "bash") {
+        bashStartedResolve?.();
+      }
+    });
+
+    const activeTurn = closeSession.sendMessage("Run long bash");
+    await bashStarted;
+    // Wait until the sleep child PID is written so we can verify it dies on close()
+    let closeChildPid = 0;
+    for (let i = 0; i < 40; i++) {
+      try {
+        const raw = (await fs.readFile(closePidFile, "utf8")).trim();
+        if (raw && /^\d+$/.test(raw)) {
+          closeChildPid = Number(raw);
+          break;
+        }
+      } catch {
+        // wait
+      }
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.ok(closeChildPid > 0, "Expected bash child PID before close()");
+
+    await closeMgr.close();
+    const closeOutcome = await activeTurn;
+    assert.equal(closeOutcome.ok, false);
+    if (!closeOutcome.ok) {
+      assert.equal(closeOutcome.aborted, true);
+    }
+
+    // Verify child process is dead and SQLite cleanly rolled back to idle
+    let closeChildAlive = true;
+    for (let i = 0; i < 20; i++) {
+      try {
+        process.kill(closeChildPid, 0);
+        await new Promise((r) => setTimeout(r, 25));
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ESRCH") {
+          closeChildAlive = false;
+          break;
+        }
+      }
+    }
+    assert.equal(closeChildAlive, false, "SessionManager.close() must kill active bash process group");
+
+    const verifyStore = new SqliteSessionStore(closeDbPath);
+    const verifyMgr = new SessionManager({
+      store: verifyStore,
+      resolveProvider: () => closeBashProvider,
+    });
+    assert.equal(verifyMgr.recoveredInterruptedCount, 0);
+    const persistedAfterClose = verifyStore.getSession(closeSession.id);
+    assert.equal(persistedAfterClose?.record.status, "idle");
+    assert.equal(verifyStore.getEvents(closeSession.id).at(-1)?.type, "turn_failed");
+    await verifyMgr.close();
+  } finally {
+    for (const file of spillFilesToCleanup) {
+      await fs.rm(file, { force: true }).catch(() => undefined);
+    }
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+
+  console.log(
+    "PASS: bash tool lifecycle & adversarial cases (process-group kill, SIGKILL escalation, timeout recovery, spill, close())",
+  );
+}
+
 await verifyToolCallAndErrorRecovery();
 await verifyMaxIterationsCap();
 await verifyMidConversationProviderSwitch();
@@ -1958,3 +2881,6 @@ await verifyToolContextAndSignalAbort();
 await verifyHybridSqliteStoreAndRestartSurvival();
 await verifyParallelSessionsAndCrashRecovery();
 await verifySessionHardeningRegressions();
+await verifyFiveToolCoreSurfaceAndSymlinkContainment();
+await verifyMultimodalReadFileProvidersCompactionAndPersistence();
+await verifyBashToolLifecycleAndAdversarialCases();

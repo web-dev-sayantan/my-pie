@@ -1,16 +1,28 @@
 import { toToolJsonSchema } from "./tools.js";
-import type {
-  ContextSnapshot,
-  LLMProvider,
-  Message,
-  TokenUsage,
-  ToolCall,
-  ToolDefinition,
+import {
+  extractToolAttachments,
+  formatByteSize,
+  formatToolOutputText,
+  hasImageBlocks,
+  type ContextSnapshot,
+  type LLMProvider,
+  type Message,
+  type TokenUsage,
+  type ToolCall,
+  type ToolDefinition,
+  type ToolOutput,
 } from "./types.js";
 
 export const DEFAULT_COMPACT_THRESHOLD = 0.8;
 export const DEFAULT_COMPACT_TARGET = 0.55;
 export const DEFAULT_KEEP_TAIL_RATIO = 0.2;
+/**
+ * Vision token heuristic per image block.
+ * Vision encoders do NOT tokenize raw base64 characters (~1,600 tokens is a
+ * conservative high-res estimate across Claude/OpenAI/Gemini; estimating via
+ * `base64.length / 4` would falsely trigger emergency compaction on 1 image).
+ */
+export const IMAGE_TOKEN_ESTIMATE = 1_600;
 
 const CLEARED_PREFIX = "[cleared";
 
@@ -107,6 +119,21 @@ export function estimateTextTokens(text: string): number {
   return Math.ceil(text.length / 4);
 }
 
+export function estimateToolOutputTokens(output: ToolOutput): number {
+  if (typeof output === "string") {
+    return estimateTextTokens(output);
+  }
+  let tokens = 0;
+  for (const block of output) {
+    if (block.type === "text") {
+      tokens += estimateTextTokens(block.text);
+    } else if (block.type === "image") {
+      tokens += IMAGE_TOKEN_ESTIMATE;
+    }
+  }
+  return tokens;
+}
+
 export function estimateMessageTokens(msg: Message): number {
   if (msg.role === "user") {
     return 4 + estimateTextTokens(msg.content);
@@ -123,7 +150,10 @@ export function estimateMessageTokens(msg: Message): number {
   }
   let tokens = 4;
   for (const result of msg.results) {
-    tokens += 6 + estimateTextTokens(result.name) + estimateTextTokens(result.output);
+    tokens +=
+      6 +
+      estimateTextTokens(result.name) +
+      estimateToolOutputTokens(result.output);
   }
   return tokens;
 }
@@ -369,14 +399,32 @@ function summarizeToolHint(call: ToolCall | undefined): string {
 function buildToolStub(
   name: string,
   hint: string,
-  output: string,
+  output: ToolOutput,
   isError: boolean,
 ): string {
-  const lineCount = output.split("\n").length;
-  const charCount = output.length.toLocaleString("en-US");
   const tag = isError ? "cleared error" : "cleared";
-  const size = lineCount > 1 ? `${lineCount} lines, ${charCount} chars` : `${charCount} chars`;
-  return `[${tag}: ${name}${hint} — ${size}; re-run tool if exact output is needed]`;
+  if (typeof output === "string") {
+    const lineCount = output.split("\n").length;
+    const charCount = output.length.toLocaleString("en-US");
+    const size =
+      lineCount > 1
+        ? `${lineCount} lines, ${charCount} chars`
+        : `${charCount} chars`;
+    return `[${tag}: ${name}${hint} — ${size}; re-run tool if exact output is needed]`;
+  }
+
+  const attachments = extractToolAttachments(output);
+  if (attachments.length > 0) {
+    const totalBytes = attachments.reduce((sum, a) => sum + a.byteLength, 0);
+    const mediaTypes = [...new Set(attachments.map((a) => a.mediaType))].join(
+      ", ",
+    );
+    const label = `${attachments.length} image${attachments.length === 1 ? "" : "s"} (${mediaTypes}, ${formatByteSize(totalBytes)})`;
+    return `[${tag}: ${name}${hint} — ${label}; re-run tool if exact output is needed]`;
+  }
+
+  const text = formatToolOutputText(output);
+  return `[${tag}: ${name}${hint} — ${text.length.toLocaleString("en-US")} chars; re-run tool if exact output is needed]`;
 }
 
 /**
@@ -427,10 +475,34 @@ export function maskToolOutputs(
 
     let mutated = false;
     const nextResults = msg.results.map((result) => {
-      if (
-        result.output.startsWith(CLEARED_PREFIX) ||
-        result.output.length < minChars
-      ) {
+      if (typeof result.output === "string") {
+        if (
+          result.output.startsWith(CLEARED_PREFIX) ||
+          result.output.length < minChars
+        ) {
+          return result;
+        }
+
+        const hint = summarizeToolHint(callById.get(result.toolCallId));
+        const stub = buildToolStub(
+          result.name,
+          hint,
+          result.output,
+          result.isError,
+        );
+        if (stub.length >= result.output.length) {
+          return result;
+        }
+
+        mutated = true;
+        clearedCount++;
+        savedChars += result.output.length - stub.length;
+        return { ...result, output: stub };
+      }
+
+      const hasImages = hasImageBlocks(result.output);
+      const formattedText = formatToolOutputText(result.output);
+      if (!hasImages && formattedText.length < minChars) {
         return result;
       }
 
@@ -441,13 +513,18 @@ export function maskToolOutputs(
         result.output,
         result.isError,
       );
-      if (stub.length >= result.output.length) {
+      const beforePayloadChars = result.output.reduce(
+        (sum, block) =>
+          sum + (block.type === "text" ? block.text.length : block.data.length),
+        0,
+      );
+      if (!hasImages && stub.length >= beforePayloadChars) {
         return result;
       }
 
       mutated = true;
       clearedCount++;
-      savedChars += result.output.length - stub.length;
+      savedChars += Math.max(0, beforePayloadChars - stub.length);
       return { ...result, output: stub };
     });
 
@@ -500,7 +577,10 @@ function serializeHistoryForSummary(messages: Message[]): string {
       lines.push(`ASSISTANT:\n${msg.text || "(no text)"}${callSummary}`);
     } else {
       const resultsText = msg.results
-        .map((r) => `- ${r.name}${r.isError ? " [ERROR]" : ""}: ${r.output}`)
+        .map(
+          (r) =>
+            `- ${r.name}${r.isError ? " [ERROR]" : ""}: ${formatToolOutputText(r.output)}`,
+        )
         .join("\n");
       lines.push(`TOOL RESULTS:\n${resultsText}`);
     }

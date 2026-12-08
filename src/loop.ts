@@ -2,16 +2,19 @@ import {
   DEFAULT_COMPACT_THRESHOLD,
   compactMessages,
 } from "./context.js";
-import type {
-  AgentLoopOptions,
-  LoopEvent,
-  Message,
-  StopReason,
-  TokenUsage,
-  ToolCall,
-  ToolContext,
-  ToolDefinition,
-  ToolResult,
+import {
+  extractToolAttachments,
+  formatToolOutputText,
+  type AgentLoopOptions,
+  type LoopEvent,
+  type Message,
+  type StopReason,
+  type TokenUsage,
+  type ToolCall,
+  type ToolContext,
+  type ToolDefinition,
+  type ToolOutput,
+  type ToolResult,
 } from "./types.js";
 
 const DEFAULT_MAX_TOKENS = 4096;
@@ -46,7 +49,7 @@ async function executeToolCall(
   call: ToolCall,
   toolMap: Map<string, ToolDefinition<any>>,
   toolContext: ToolContext,
-): Promise<{ output: string; isError: boolean }> {
+): Promise<{ output: ToolOutput; isError: boolean }> {
   const tool = toolMap.get(call.name);
   if (!tool) {
     return {
@@ -64,7 +67,9 @@ async function executeToolCall(
   }
 
   try {
+    toolContext.signal?.throwIfAborted();
     const output = await tool.execute(parsed.data, toolContext);
+    toolContext.signal?.throwIfAborted();
     return { output, isError: false };
   } catch (err) {
     if (toolContext.signal?.aborted) {
@@ -239,12 +244,14 @@ export async function* runAgentLoop(
         toolContext,
       );
 
+      const attachments = extractToolAttachments(output);
       yield {
         type: "tool_end",
         id: call.id,
         name: call.name,
-        output,
+        output: formatToolOutputText(output),
         isError,
+        ...(attachments.length > 0 ? { attachments } : {}),
       };
 
       results.push({

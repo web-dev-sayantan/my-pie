@@ -25,7 +25,8 @@ import type { LLMProvider, Message, ToolDefinition } from "./types.js";
 
 export const DEFAULT_BASE_SYSTEM_PROMPT = [
   "You are a concise, helpful coding assistant running inside a minimal first-principles agent harness.",
-  "Use the available tools when you need to inspect or edit files in the workspace rather than guessing.",
+  "Use your 5 core tools (read_file, write_file, edit_file, grep, bash) rather than guessing.",
+  "read_file supports both text files (with optional offset/limit line ranges) and images (PNG, JPEG, GIF, WebP); use bash for directory listings, git, tests, builds, and CLI utilities.",
 ].join(" ");
 
 export const DEFAULT_SESSION_TITLE = "New session";

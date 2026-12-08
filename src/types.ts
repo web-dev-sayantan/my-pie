@@ -16,6 +16,102 @@ export interface ToolContext {
   sessionId?: string;
 }
 
+export type ImageMediaType =
+  | "image/png"
+  | "image/jpeg"
+  | "image/gif"
+  | "image/webp";
+
+export type ToolContentBlock =
+  | { type: "text"; text: string }
+  | {
+      type: "image";
+      mediaType: ImageMediaType;
+      /** Base64-encoded image bytes (without a `data:...;base64,` prefix). */
+      data: string;
+      /** Original binary size in bytes (used for logs, stubs, and metadata). */
+      byteLength?: number;
+      /** Optional workspace-relative path for logs and compaction stubs. */
+      path?: string;
+    };
+
+/**
+ * Canonical tool execution output:
+ *   - Plain UTF-8 `string` for text tools (keeps wire payloads and SQLite compact).
+ *   - `ToolContentBlock[]` for multimodal tools (e.g. `read_file` on images).
+ */
+export type ToolOutput = string | ToolContentBlock[];
+
+/**
+ * Lightweight attachment metadata emitted on `tool_end` events so the event log
+ * (`session_events`) and UI renderers never store or print raw base64 blobs.
+ */
+export interface ToolAttachmentSummary {
+  type: "image";
+  mediaType: ImageMediaType;
+  byteLength: number;
+  path?: string;
+}
+
+export function formatByteSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+export function hasImageBlocks(output: ToolOutput): boolean {
+  return (
+    Array.isArray(output) && output.some((block) => block.type === "image")
+  );
+}
+
+export function extractToolAttachments(
+  output: ToolOutput,
+): ToolAttachmentSummary[] {
+  if (typeof output === "string") return [];
+  const attachments: ToolAttachmentSummary[] = [];
+  for (const block of output) {
+    if (block.type === "image") {
+      attachments.push({
+        type: "image",
+        mediaType: block.mediaType,
+        byteLength:
+          block.byteLength ?? Math.floor((block.data.length * 3) / 4),
+        ...(block.path ? { path: block.path } : {}),
+      });
+    }
+  }
+  return attachments;
+}
+
+/**
+ * Format a `ToolOutput` into a human- and log-friendly UTF-8 string.
+ * Never includes raw base64 image payloads.
+ */
+export function formatToolOutputText(output: ToolOutput): string {
+  if (typeof output === "string") return output;
+
+  const textParts: string[] = [];
+  const imageSummaries: string[] = [];
+  for (const block of output) {
+    if (block.type === "text") {
+      if (block.text) textParts.push(block.text);
+    } else if (block.type === "image") {
+      const bytes =
+        block.byteLength ?? Math.floor((block.data.length * 3) / 4);
+      const label = block.path
+        ? `[image: ${block.path} (${block.mediaType}, ${formatByteSize(bytes)})]`
+        : `[image: ${block.mediaType}, ${formatByteSize(bytes)}]`;
+      imageSummaries.push(label);
+    }
+  }
+
+  if (textParts.length > 0) {
+    return textParts.join("\n");
+  }
+  return imageSummaries.join("\n") || "(empty multimodal output)";
+}
+
 /**
  * A single capability the model can invoke.
  * Arguments are validated with Zod before `execute` runs.
@@ -24,7 +120,7 @@ export interface ToolDefinition<TInput = unknown> {
   name: string;
   description: string;
   inputSchema: z.ZodType<TInput>;
-  execute: (input: TInput, ctx: ToolContext) => Promise<string> | string;
+  execute: (input: TInput, ctx: ToolContext) => Promise<ToolOutput> | ToolOutput;
 }
 
 export interface ToolCall {
@@ -36,7 +132,7 @@ export interface ToolCall {
 export interface ToolResult {
   toolCallId: string;
   name: string;
-  output: string;
+  output: ToolOutput;
   isError: boolean;
 }
 
@@ -124,6 +220,7 @@ export type LoopEvent =
       name: string;
       output: string;
       isError: boolean;
+      attachments?: ToolAttachmentSummary[];
     }
   | {
       type: "compaction";

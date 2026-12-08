@@ -1,18 +1,21 @@
 import OpenAI from "openai";
 import type {
+  ChatCompletionContentPart,
   ChatCompletionCreateParamsStreaming,
   ChatCompletionMessageParam,
   ChatCompletionTool,
 } from "openai/resources/chat/completions";
 import { toToolJsonSchema } from "../tools.js";
-import type {
-  LLMProvider,
-  Message,
-  ModelTurnRequest,
-  ProviderStreamEvent,
-  StopReason,
-  TokenUsage,
-  ToolCall,
+import {
+  formatToolOutputText,
+  type ImageMediaType,
+  type LLMProvider,
+  type Message,
+  type ModelTurnRequest,
+  type ProviderStreamEvent,
+  type StopReason,
+  type TokenUsage,
+  type ToolCall,
 } from "../types.js";
 
 /**
@@ -109,12 +112,52 @@ export function buildOpenAIRequest(
           : {}),
       });
     } else if (msg.role === "tool_results") {
-      // OpenAI wire protocol uses one `role: "tool"` message per tool call result
+      // OpenAI Chat Completions requires all `role: "tool"` messages to be contiguous
+      // immediately following the assistant `tool_calls` message, and does NOT accept
+      // `image_url` parts inside `role: "tool"`. Emit text-only `role: "tool"` messages
+      // first, then append a single synthetic `role: "user"` message carrying any images.
+      const pendingImages: Array<{
+        mediaType: ImageMediaType;
+        data: string;
+        label: string;
+      }> = [];
+
       for (const result of msg.results) {
+        if (Array.isArray(result.output)) {
+          for (const block of result.output) {
+            if (block.type === "image") {
+              pendingImages.push({
+                mediaType: block.mediaType,
+                data: block.data,
+                label: block.path ?? result.name,
+              });
+            }
+          }
+        }
         messages.push({
           role: "tool",
           tool_call_id: result.toolCallId,
-          content: result.output,
+          content: formatToolOutputText(result.output),
+        });
+      }
+
+      if (pendingImages.length > 0) {
+        const parts: ChatCompletionContentPart[] = pendingImages.map((img) => ({
+          type: "image_url",
+          image_url: {
+            url: `data:${img.mediaType};base64,${img.data}`,
+          },
+        }));
+        const labels = pendingImages.map((img) => img.label).join(", ");
+        // Place trailing text part AFTER `image_url` parts so explicit cache_control
+        // breakpoints (OpenRouter -> Claude/Gemini) cache the image payload too.
+        parts.push({
+          type: "text",
+          text: `Attached ${pendingImages.length} image${pendingImages.length === 1 ? "" : "s"} from tool output above (${labels}).`,
+        });
+        messages.push({
+          role: "user",
+          content: parts,
         });
       }
     }
@@ -124,11 +167,10 @@ export function buildOpenAIRequest(
   if (useExplicitCache) {
     for (let i = messages.length - 1; i >= 0; i--) {
       const msg = messages[i];
-      if (
-        msg &&
-        (msg.role === "user" || msg.role === "tool") &&
-        typeof msg.content === "string"
-      ) {
+      if (!msg || (msg.role !== "user" && msg.role !== "tool")) {
+        continue;
+      }
+      if (typeof msg.content === "string") {
         const part: CacheableTextPart = {
           type: "text",
           text: msg.content,
@@ -138,6 +180,24 @@ export function buildOpenAIRequest(
           ...msg,
           content: [part],
         } as ChatCompletionMessageParam;
+        break;
+      }
+      if (Array.isArray(msg.content)) {
+        const cloned = [...msg.content];
+        for (let j = cloned.length - 1; j >= 0; j--) {
+          const part = cloned[j];
+          if (part && part.type === "text") {
+            cloned[j] = {
+              ...part,
+              cache_control: { type: "ephemeral" },
+            } as unknown as (typeof cloned)[number];
+            messages[i] = {
+              ...msg,
+              content: cloned,
+            } as ChatCompletionMessageParam;
+            break;
+          }
+        }
         break;
       }
     }

@@ -1,10 +1,5 @@
 import { z } from "zod";
-import {
-  createCoreTools,
-  createDeferredTools,
-  defineTool,
-  toToolJsonSchema,
-} from "./tools.js";
+import { createCoreTools, defineTool, toToolJsonSchema } from "./tools.js";
 import type { ToolDefinition } from "./types.js";
 
 interface DeferredEntry {
@@ -160,9 +155,11 @@ export class ToolRegistry {
 }
 
 /**
- * Convenience builder for the default hybrid toolset:
- *   - Eager core coding tools (`list_files`, `read_file`, `grep`, `write_file`, `edit_file`)
- *   - Deferred long-tail tools (`git_status`, `git_diff`, `git_log`) behind `tool_search`/`tool_call`
+ * Convenience builder for the default 5-tool coding core:
+ *   - Eager core tools (`read_file`, `write_file`, `edit_file`, `grep`, `bash`)
+ *   - Zero default deferred tools (so `toLoopTools()` exposes strictly the 5 core
+ *     tools without `tool_search`/`tool_call` overhead until MCP/external tools
+ *     are registered via `.deferred(...)`).
  */
 export function createDefaultToolRegistry(
   pinnedRootDir?: string,
@@ -170,9 +167,6 @@ export function createDefaultToolRegistry(
   const registry = new ToolRegistry();
   for (const tool of createCoreTools(pinnedRootDir)) {
     registry.eager(tool);
-  }
-  for (const { tool, category } of createDeferredTools(pinnedRootDir)) {
-    registry.deferred(tool, category);
   }
   return registry;
 }
