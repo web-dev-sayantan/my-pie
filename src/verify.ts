@@ -3,6 +3,14 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { z } from "zod";
+import {
+  ContextTracker,
+  compactMessages,
+  findSafeSplitIndex,
+  maskToolOutputs,
+  parseCompactArgs,
+  resolveContextWindow,
+} from "./context.js";
 import { runAgentLoop } from "./loop.js";
 import { buildAnthropicRequest } from "./providers/anthropic.js";
 import { buildOpenAIRequest } from "./providers/openai-compatible.js";
@@ -50,6 +58,7 @@ function createMockProvider(
 
 const ZERO_USAGE = {
   inputTokens: 100,
+  promptTokens: 180,
   outputTokens: 20,
   cacheReadTokens: 80,
   cacheWriteTokens: 0,
@@ -510,6 +519,7 @@ function verifyChalkRenderer() {
     model: "qwen2.5-coder",
     promptCaching: true,
     exposedToolCount: 7,
+    contextWindow: 32_768,
   });
   renderer.renderEvent({ type: "iteration_start", iteration: 1 });
   renderer.renderEvent({ type: "text_delta", text: "Checking " });
@@ -528,14 +538,24 @@ function verifyChalkRenderer() {
     isError: false,
   });
   renderer.renderEvent({
+    type: "compaction",
+    stage: "mask_tools",
+    beforeTokens: 28_000,
+    afterTokens: 6_400,
+    clearedToolResults: 4,
+    summarizedMessages: 0,
+  });
+  renderer.renderEvent({
     type: "turn_end",
     stopReason: "end_turn",
     usage: {
       inputTokens: 120,
+      promptTokens: 1520,
       outputTokens: 30,
       cacheReadTokens: 1400,
       cacheWriteTokens: 0,
     },
+    context: { usedTokens: 1550, limitTokens: 32_768, percent: 5 },
   });
   // Verify mid-stream error flushes line state cleanly before next delta
   renderer.renderEvent({ type: "text_delta", text: "partial stream" });
@@ -553,6 +573,8 @@ function verifyChalkRenderer() {
   assert.ok(stdoutText.includes("(+2 more lines)"));
   assert.equal(stdoutText.includes("\x1b[31m"), false, "Raw ANSI in tool output must be stripped");
   assert.ok(stdoutText.includes("cache read 1,400"));
+  assert.ok(stdoutText.includes("compacted [mask_tools]"));
+  assert.ok(stdoutText.includes("ctx 1.6k/32.8k (5%)"));
   assert.ok(stdoutText.includes("qwen2.5-coder"));
   assert.ok(stdoutText.includes("partial stream\n"), "Mid-stream text must be flushed on error");
   assert.ok(stderrText.includes("Connection refused"));
@@ -650,6 +672,335 @@ async function verifyAbortAndAtomicRollback() {
   console.log("PASS: turn timeout / AbortSignal + atomic multi-iteration rollback");
 }
 
+async function verifyContextTrackingAndCompaction() {
+  // 1. Context window resolution defaults & overrides
+  assert.equal(resolveContextWindow("anthropic", "claude-sonnet-4-5"), 200_000);
+  assert.equal(resolveContextWindow("omlx", "qwen3-coder-30b"), 32_768);
+  assert.equal(resolveContextWindow("omlx", "qwen3-coder-30b", 65_536), 65_536);
+
+  // 2. Stage 1 observation masking: 1-line stubs with tool arg hints + recent-tail protection + idempotency
+  const bigFile = "export const x = 1;\n".repeat(400); // ~8,000 chars
+  const history: Message[] = [
+    { role: "user", content: "Inspect src/a.ts" },
+    {
+      role: "assistant",
+      text: "",
+      toolCalls: [{ id: "t1", name: "read_file", input: { path: "src/a.ts" } }],
+    },
+    {
+      role: "tool_results",
+      results: [
+        { toolCallId: "t1", name: "read_file", output: bigFile, isError: false },
+      ],
+    },
+    { role: "assistant", text: "Read src/a.ts and found x = 1.", toolCalls: [] },
+    { role: "user", content: "Now inspect src/b.ts" },
+    {
+      role: "assistant",
+      text: "",
+      toolCalls: [{ id: "t2", name: "read_file", input: { path: "src/b.ts" } }],
+    },
+    {
+      role: "tool_results",
+      results: [
+        { toolCallId: "t2", name: "read_file", output: bigFile, isError: false },
+      ],
+    },
+  ];
+
+  // Auto mode keeps the latest tool_results message intact
+  const maskedAuto = maskToolOutputs(history, { keepRecentToolMessages: 1 });
+  assert.equal(maskedAuto.clearedCount, 1);
+  const firstToolRes = maskedAuto.messages[2];
+  assert.equal(firstToolRes?.role, "tool_results");
+  if (firstToolRes?.role === "tool_results") {
+    assert.ok(firstToolRes.results[0]?.output.startsWith('[cleared: read_file("src/a.ts")'));
+    assert.equal(firstToolRes.results[0]?.toolCallId, "t1");
+  }
+  const latestToolRes = maskedAuto.messages[6];
+  if (latestToolRes?.role === "tool_results") {
+    assert.equal(latestToolRes.results[0]?.output, bigFile);
+  }
+
+  // Idempotent on second pass
+  const maskedAgain = maskToolOutputs(maskedAuto.messages, { keepRecentToolMessages: 1 });
+  assert.equal(maskedAgain.clearedCount, 0);
+
+  // 3. Safe split index NEVER splits between assistant(toolCalls) and tool_results
+  const splitIdx = findSafeSplitIndex(history, 2_500);
+  assert.equal(history[splitIdx]?.role, "user");
+
+  // 4. Two-stage escalation stops at Stage 1 (zero LLM calls) when masking drops below target
+  const { provider: unusedProvider, requests: stage1Requests } = createMockProvider(
+    "should-not-call",
+    [],
+  );
+  const stage1Only = await compactMessages({
+    provider: unusedProvider,
+    model: "mock",
+    system: "sys",
+    tools: [],
+    messages: history,
+    limitTokens: 4_000,
+    targetRatio: 0.7,
+    keepRecentToolMessages: 0,
+  });
+  assert.equal(stage1Only.stage, "mask_tools");
+  assert.equal(stage1Only.clearedToolResults, 2);
+  assert.equal(stage1Requests.length, 0, "Stage 1 must not make any LLM calls");
+  assert.ok(stage1Only.afterTokens < stage1Only.beforeTokens);
+
+  // 5. Stage 2 escalation fires when text alone still exceeds target (and sees already-masked head!)
+  const longDialogue: Message[] = [
+    { role: "user", content: `Requirement: ${"a".repeat(2000)}` },
+    {
+      role: "assistant",
+      text: "",
+      toolCalls: [{ id: "t1", name: "read_file", input: { path: "src/a.ts" } }],
+    },
+    {
+      role: "tool_results",
+      results: [{ toolCallId: "t1", name: "read_file", output: bigFile, isError: false }],
+    },
+    { role: "assistant", text: `Analysis: ${"b".repeat(2000)}`, toolCalls: [] },
+    { role: "user", content: "What should we do next?" },
+  ];
+  const { provider: summaryProvider, requests: summaryReqs } = createMockProvider(
+    "mock-summarizer",
+    [
+      [
+        {
+          type: "response_complete",
+          assistantMessage: {
+            role: "assistant",
+            text: "1. Goal: refactor src/a.ts\n5. Next: implement tests",
+            toolCalls: [],
+          },
+          stopReason: "end_turn",
+          usage: ZERO_USAGE,
+        },
+      ],
+    ],
+  );
+  const escalated = await compactMessages({
+    provider: summaryProvider,
+    model: "mock",
+    system: "sys",
+    tools: [],
+    messages: longDialogue,
+    limitTokens: 1_500,
+    targetRatio: 0.55,
+    keepRecentToolMessages: 0,
+  });
+  assert.equal(escalated.stage, "llm_summary");
+  assert.equal(escalated.clearedToolResults, 1);
+  assert.ok(escalated.summarizedMessages >= 2);
+  assert.equal(summaryReqs.length, 1);
+  // Summarizer should receive the Stage-1 masked stub, NOT the raw 8KB file dump!
+  const summaryInput =
+    summaryReqs[0]?.messages[0]?.role === "user"
+      ? summaryReqs[0].messages[0].content
+      : "";
+  assert.ok(summaryInput.includes('[cleared: read_file("src/a.ts")'));
+  assert.equal(summaryInput.includes(bigFile), false);
+  assert.equal(escalated.messages[0]?.role, "user");
+  assert.equal(escalated.messages[1]?.role, "assistant");
+  assert.equal(escalated.messages.at(-1)?.role, "user");
+
+  // 6. Explicit --summarize on a single-turn conversation reports skippedSummaryReason cleanly
+  const singleTurn: Message[] = [
+    { role: "user", content: "Just one turn" },
+    { role: "assistant", text: "Reply", toolCalls: [] },
+  ];
+  const unsplit = await compactMessages({
+    provider: unusedProvider,
+    model: "mock",
+    system: "sys",
+    tools: [],
+    messages: singleTurn,
+    limitTokens: 100,
+    forceSummarize: true,
+  });
+  assert.equal(unsplit.changed, false);
+  assert.ok(unsplit.skippedSummaryReason?.includes("at least 2 user turns"));
+
+  // 7. Auto-compaction inside runAgentLoop keeps latest 2 tool_results by default,
+  //    records compaction stats, and supports /restore via ContextTracker.restoreLastCompaction()
+  const tracker = new ContextTracker(2_500);
+  const threeToolTurns: Message[] = [
+    ...history,
+    { role: "assistant", text: "Read b.ts too.", toolCalls: [] },
+    { role: "user", content: "Now inspect src/c.ts" },
+    {
+      role: "assistant",
+      text: "",
+      toolCalls: [{ id: "t3", name: "read_file", input: { path: "src/c.ts" } }],
+    },
+    {
+      role: "tool_results",
+      results: [{ toolCallId: "t3", name: "read_file", output: bigFile, isError: false }],
+    },
+  ];
+  const liveMessages: Message[] = structuredClone(threeToolTurns);
+  const { provider: loopProvider } = createMockProvider("mock-live", [
+    [
+      {
+        type: "response_complete",
+        assistantMessage: { role: "assistant", text: "All good.", toolCalls: [] },
+        stopReason: "end_turn",
+        usage: {
+          inputTokens: 400,
+          promptTokens: 400,
+          outputTokens: 20,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+        },
+      },
+    ],
+  ]);
+
+  const events: LoopEvent[] = [];
+  for await (const event of runAgentLoop({
+    provider: loopProvider,
+    model: "mock",
+    system: "sys",
+    messages: liveMessages,
+    tools: [],
+    contextTracker: tracker,
+    // Omit keepRecentToolMessages to verify default = 2
+    autoCompact: { thresholdRatio: 0.8, targetRatio: 5.0 },
+  })) {
+    events.push(event);
+  }
+
+  const compactEvt = events.find((e) => e.type === "compaction");
+  assert.ok(compactEvt && compactEvt.type === "compaction");
+  assert.equal(compactEvt.stage, "mask_tools");
+  assert.equal(compactEvt.clearedToolResults, 1, "Default keepRecentToolMessages=2 clears 1 of 3 tool turns");
+
+  const info = tracker.breakdown({ system: "sys", tools: [], messages: liveMessages });
+  assert.equal(info.compactions.count, 1);
+  assert.ok(info.compactions.tokensSaved > 0);
+  assert.equal(info.canRestore, true);
+
+  const restored = tracker.restoreLastCompaction();
+  assert.ok(restored);
+  assert.equal(restored.length, threeToolTurns.length);
+  const restoredFirstTool = restored[2];
+  assert.equal(
+    restoredFirstTool?.role === "tool_results" ? restoredFirstTool.results[0]?.output : "",
+    bigFile,
+    "/restore must bring back the original unmasked tool output",
+  );
+  assert.equal(tracker.restoreLastCompaction(), null, "Snapshot is single-use");
+
+  const turnEndEvt = events.find((e) => e.type === "turn_end");
+  assert.ok(turnEndEvt && turnEndEvt.type === "turn_end" && turnEndEvt.context);
+  assert.equal(turnEndEvt.context.usedTokens, 420);
+
+  // 8. Atomic rollback restores BOTH messages AND ContextTracker state when a turn
+  //    fails after auto-compaction has already fired in iteration 1
+  const rollbackTracker = new ContextTracker(2_500);
+  const rollbackMessages: Message[] = structuredClone(threeToolTurns);
+  rollbackTracker.recordTurnUsage(
+    {
+      inputTokens: 2_100,
+      promptTokens: 2_100,
+      outputTokens: 100,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+    },
+    rollbackMessages.length,
+  );
+  const preTurnMsgs = structuredClone(rollbackMessages);
+  const preTurnState = rollbackTracker.snapshotState();
+  rollbackMessages.push({ role: "user", content: "This turn will fail mid-flight" });
+
+  const failingAfterCompact: LLMProvider = {
+    id: "mock-fail-after-compact",
+    async *streamTurn() {
+      throw new Error("Simulated provider failure after auto-compaction");
+    },
+  };
+
+  let sawCompactionBeforeFail = false;
+  await assert.rejects(async () => {
+    for await (const event of runAgentLoop({
+      provider: failingAfterCompact,
+      model: "mock",
+      system: "sys",
+      messages: rollbackMessages,
+      tools: [],
+      contextTracker: rollbackTracker,
+      autoCompact: { thresholdRatio: 0.8, targetRatio: 5.0 },
+    })) {
+      if (event.type === "compaction") sawCompactionBeforeFail = true;
+    }
+  });
+
+  assert.equal(sawCompactionBeforeFail, true);
+  assert.equal(
+    rollbackTracker.breakdown({ system: "sys", tools: [], messages: rollbackMessages })
+      .compactions.count,
+    1,
+    "Before rollback, compaction was recorded",
+  );
+
+  // Perform the exact atomic rollback used by index.ts
+  rollbackMessages.splice(0, rollbackMessages.length, ...preTurnMsgs);
+  rollbackTracker.restoreState(preTurnState);
+
+  const afterRollback = rollbackTracker.breakdown({
+    system: "sys",
+    tools: [],
+    messages: rollbackMessages,
+  });
+  assert.equal(rollbackMessages.length, preTurnMsgs.length);
+  assert.equal(afterRollback.compactions.count, 0, "Discarded compaction must not stay in stats");
+  assert.equal(afterRollback.canRestore, false, "Failed turn must not leak into /restore snapshot");
+  assert.equal(afterRollback.source, "exact+delta", "Exact baseline from previous turn preserved");
+  assert.equal(afterRollback.totalTokens, 2_200);
+
+  // 9. Strict /compact argument parsing rejects unknown flags & malformed flags cleanly
+  assert.deepEqual(parseCompactArgs(""), { ok: true, forceSummarize: false });
+  assert.deepEqual(parseCompactArgs("   "), { ok: true, forceSummarize: false });
+  assert.deepEqual(parseCompactArgs("--summarize"), {
+    ok: true,
+    forceSummarize: true,
+  });
+  assert.deepEqual(parseCompactArgs("--summarize keep auth decisions"), {
+    ok: true,
+    forceSummarize: true,
+    focus: "keep auth decisions",
+  });
+  assert.deepEqual(parseCompactArgs("  --summarize\tkeep db schema  "), {
+    ok: true,
+    forceSummarize: true,
+    focus: "keep db schema",
+  });
+  assert.deepEqual(parseCompactArgs("keep auth decisions"), {
+    ok: true,
+    forceSummarize: true,
+    focus: "keep auth decisions",
+  });
+
+  const unknownFlag = parseCompactArgs("--other");
+  assert.equal(unknownFlag.ok, false);
+  if (!unknownFlag.ok) {
+    assert.ok(unknownFlag.error.includes('Unknown flag "--other"'));
+  }
+
+  const malformedFlag = parseCompactArgs("--summarizefoo");
+  assert.equal(malformedFlag.ok, false);
+  if (!malformedFlag.ok) {
+    assert.ok(malformedFlag.error.includes('Unknown flag "--summarizefoo"'));
+  }
+
+  console.log(
+    "PASS: context window tracking + brave 2-stage compaction + /restore + rollback + /compact args",
+  );
+}
+
 await verifyToolCallAndErrorRecovery();
 await verifyMaxIterationsCap();
 await verifyMidConversationProviderSwitch();
@@ -659,3 +1010,4 @@ await verifyHybridDeferredToolsPreserveCache();
 await verifyCoreFileTools();
 verifyChalkRenderer();
 await verifyAbortAndAtomicRollback();
+await verifyContextTrackingAndCompaction();

@@ -1,3 +1,4 @@
+import type { ContextBreakdown } from "../context.js";
 import type { LoopEvent } from "../types.js";
 
 export interface BannerInfo {
@@ -5,6 +6,7 @@ export interface BannerInfo {
   model: string;
   promptCaching: boolean;
   exposedToolCount: number;
+  contextWindow: number;
 }
 
 /**
@@ -17,6 +19,7 @@ export interface Renderer {
   renderBanner(info: BannerInfo): void;
   renderEvent(event: LoopEvent): void;
   renderModels(providerId: string, models: string[], activeModel: string): void;
+  renderContext(info: ContextBreakdown, thresholdRatio: number): void;
   renderInfo(message: string): void;
   renderError(message: string): void;
   renderTurnSeparator(): void;

@@ -1,4 +1,5 @@
 import type { z } from "zod";
+import type { AutoCompactConfig, ContextTracker } from "./context.js";
 
 /**
  * A single capability the model can invoke.
@@ -139,4 +140,8 @@ export interface AgentLoopOptions {
   signal?: AbortSignal;
   /** Optional per-model-turn timeout in milliseconds. */
   turnTimeoutMs?: number;
+  /** Optional context window tracker for live occupancy + auto-compaction. */
+  contextTracker?: ContextTracker;
+  /** Enable automatic high-water-mark compaction before model turns. */
+  autoCompact?: AutoCompactConfig | false;
 }

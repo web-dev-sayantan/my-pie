@@ -1,3 +1,7 @@
+import {
+  DEFAULT_COMPACT_THRESHOLD,
+  compactMessages,
+} from "./context.js";
 import type {
   AgentLoopOptions,
   LoopEvent,
@@ -10,7 +14,7 @@ import type {
 } from "./types.js";
 
 const DEFAULT_MAX_TOKENS = 4096;
-const DEFAULT_MAX_ITERATIONS = 10;
+const DEFAULT_MAX_ITERATIONS = 25;
 
 function createTurnSignal(
   parentSignal?: AbortSignal,
@@ -94,6 +98,8 @@ export async function* runAgentLoop(
     promptCaching = true,
     signal,
     turnTimeoutMs,
+    contextTracker,
+    autoCompact,
   } = options;
 
   const toolMap = new Map(tools.map((tool) => [tool.name, tool]));
@@ -102,10 +108,47 @@ export async function* runAgentLoop(
     signal?.throwIfAborted();
     yield { type: "iteration_start", iteration };
 
+    // 0. High-water-mark auto-compaction (only triggers when crossing threshold
+    //    so normal turns remain append-only and preserve prompt cache hits).
+    if (contextTracker && autoCompact) {
+      const threshold = autoCompact.thresholdRatio ?? DEFAULT_COMPACT_THRESHOLD;
+      const current = contextTracker.snapshot({ system, tools, messages });
+      if (
+        current.limitTokens > 0 &&
+        current.usedTokens / current.limitTokens >= threshold
+      ) {
+        const compacted = await compactMessages({
+          provider,
+          model,
+          system,
+          tools,
+          messages,
+          limitTokens: current.limitTokens,
+          targetRatio: autoCompact.targetRatio,
+          keepRecentToolMessages: autoCompact.keepRecentToolMessages ?? 2,
+          minCharsToClear: autoCompact.minCharsToClear,
+          signal,
+        });
+        if (compacted.changed) {
+          contextTracker.recordCompaction(messages, compacted);
+          messages.splice(0, messages.length, ...compacted.messages);
+          yield {
+            type: "compaction",
+            stage: compacted.stage,
+            beforeTokens: compacted.beforeTokens,
+            afterTokens: compacted.afterTokens,
+            clearedToolResults: compacted.clearedToolResults,
+            summarizedMessages: compacted.summarizedMessages,
+          };
+        }
+      }
+    }
+
     let assistantMessage: Extract<Message, { role: "assistant" }> | undefined;
     let stopReason: StopReason = "end_turn";
     let usage: TokenUsage = {
       inputTokens: 0,
+      promptTokens: 0,
       outputTokens: 0,
       cacheReadTokens: 0,
       cacheWriteTokens: 0,
@@ -149,10 +192,14 @@ export async function* runAgentLoop(
     // 2. Append the assistant turn (append-only preserves prompt-cache prefix).
     messages.push(assistantMessage);
 
+    contextTracker?.recordTurnUsage(usage, messages.length);
+    const context = contextTracker?.snapshot({ system, tools, messages });
+
     yield {
       type: "turn_end",
       stopReason,
       usage,
+      ...(context ? { context } : {}),
     };
 
     // 3. Stop when the model has no tool calls to run.

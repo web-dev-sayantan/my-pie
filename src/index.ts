@@ -1,6 +1,13 @@
 import "dotenv/config";
 import readline from "node:readline/promises";
 import { stdin as input, stdout as output } from "node:process";
+import {
+  ContextTracker,
+  DEFAULT_COMPACT_THRESHOLD,
+  compactMessages,
+  parseCompactArgs,
+  resolveContextWindow,
+} from "./context.js";
 import { runAgentLoop } from "./loop.js";
 import {
   createProviderById,
@@ -17,6 +24,9 @@ const BASE_SYSTEM_PROMPT = [
 ].join(" ");
 
 const DEFAULT_TURN_TIMEOUT_MS = Number(process.env.TURN_TIMEOUT_MS) || 120_000;
+const ENV_CONTEXT_WINDOW = Number(process.env.CONTEXT_WINDOW) || undefined;
+const COMPACT_THRESHOLD =
+  Number(process.env.COMPACT_THRESHOLD) || DEFAULT_COMPACT_THRESHOLD;
 
 function isAbortError(err: unknown): boolean {
   return (
@@ -58,6 +68,11 @@ async function main() {
     : BASE_SYSTEM_PROMPT;
 
   const messages: Message[] = [];
+  let contextOverride = ENV_CONTEXT_WINDOW;
+  const contextTracker = new ContextTracker(
+    resolveContextWindow(provider.id, model, contextOverride),
+  );
+
   const rl = readline.createInterface({ input, output });
   let activeTurnController: AbortController | null = null;
 
@@ -74,6 +89,7 @@ async function main() {
     model,
     promptCaching,
     exposedToolCount: tools.length,
+    contextWindow: contextTracker.limit,
   });
 
   try {
@@ -94,7 +110,95 @@ async function main() {
 
       if (userInput === "/clear") {
         messages.length = 0;
+        contextTracker.resetSession();
         renderer.renderInfo("Conversation cleared.");
+        continue;
+      }
+
+      if (userInput === "/restore") {
+        const restored = contextTracker.restoreLastCompaction();
+        if (!restored) {
+          renderer.renderInfo("No compaction snapshot available to restore.");
+        } else {
+          messages.splice(0, messages.length, ...restored);
+          renderer.renderInfo(
+            `Restored pre-compaction history (${messages.length} messages).`,
+          );
+        }
+        continue;
+      }
+
+      if (userInput === "/context" || userInput.startsWith("/context ")) {
+        const arg = userInput.slice("/context".length).trim();
+        if (arg) {
+          const parsed = Number(arg);
+          if (!Number.isFinite(parsed) || parsed < 1024) {
+            renderer.renderError("Usage: /context [window_tokens >= 1024]");
+            continue;
+          }
+          contextOverride = Math.floor(parsed);
+          contextTracker.setLimit(contextOverride);
+        }
+        renderer.renderContext(
+          contextTracker.breakdown({ system: systemPrompt, tools, messages }),
+          COMPACT_THRESHOLD,
+        );
+        continue;
+      }
+
+      if (userInput === "/compact" || userInput.startsWith("/compact ")) {
+        const parsed = parseCompactArgs(userInput.slice("/compact".length));
+        if (!parsed.ok) {
+          renderer.renderError(parsed.error);
+          continue;
+        }
+        const { forceSummarize, focus } = parsed;
+
+        const controller = new AbortController();
+        activeTurnController = controller;
+        try {
+          const result = await compactMessages({
+            provider,
+            model,
+            system: systemPrompt,
+            tools,
+            messages,
+            limitTokens: contextTracker.limit,
+            // Manual /compact at idle clears all interim tool outputs to 1-line stubs
+            keepRecentToolMessages: 0,
+            forceSummarize,
+            focus,
+            signal: controller.signal,
+          });
+          if (!result.changed) {
+            renderer.renderInfo(
+              result.skippedSummaryReason ??
+                "Nothing to compact yet (no large tool outputs or multi-turn history to condense).",
+            );
+          } else {
+            contextTracker.recordCompaction(messages, result);
+            messages.splice(0, messages.length, ...result.messages);
+            renderer.renderEvent({
+              type: "compaction",
+              stage: result.stage,
+              beforeTokens: result.beforeTokens,
+              afterTokens: result.afterTokens,
+              clearedToolResults: result.clearedToolResults,
+              summarizedMessages: result.summarizedMessages,
+            });
+            if (result.skippedSummaryReason) {
+              renderer.renderInfo(result.skippedSummaryReason);
+            } else {
+              renderer.renderTurnSeparator();
+            }
+          }
+        } catch (err) {
+          renderer.renderError(
+            `Compaction failed: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        } finally {
+          activeTurnController = null;
+        }
         continue;
       }
 
@@ -129,6 +233,10 @@ async function main() {
         const nextModel = userInput.slice("/model ".length).trim();
         if (nextModel) {
           model = nextModel;
+          contextTracker.setLimit(
+            resolveContextWindow(provider.id, model, contextOverride),
+          );
+          contextTracker.invalidateExact();
           renderer.renderInfo(`Switched model → ${provider.id}:${model}`);
         }
         continue;
@@ -154,6 +262,10 @@ async function main() {
               // Keep "default" if the local server isn't reachable yet
             }
           }
+          contextTracker.setLimit(
+            resolveContextWindow(provider.id, model, contextOverride),
+          );
+          contextTracker.invalidateExact();
           renderer.renderInfo(
             `Switched → ${provider.id}:${model} (kept ${messages.length} history messages)`,
           );
@@ -165,7 +277,8 @@ async function main() {
         continue;
       }
 
-      const checkpoint = messages.length;
+      const preTurnSnapshot = structuredClone(messages);
+      const preTurnTrackerState = contextTracker.snapshotState();
       messages.push({ role: "user", content: userInput });
 
       const controller = new AbortController();
@@ -181,22 +294,27 @@ async function main() {
           promptCaching,
           signal: controller.signal,
           turnTimeoutMs: DEFAULT_TURN_TIMEOUT_MS,
+          contextTracker,
+          autoCompact: { thresholdRatio: COMPACT_THRESHOLD },
         })) {
           renderer.renderEvent(event);
         }
       } catch (err) {
-        // Atomic turn rollback: never leave half-completed tool loops or
-        // back-to-back user messages in history after an error or cancel.
-        messages.length = checkpoint;
+        // Atomic turn rollback: restore exact pre-turn history AND tracker state
+        // even if intermediate tool calls or auto-compaction ran before the failure.
+        messages.splice(0, messages.length, ...preTurnSnapshot);
+        contextTracker.restoreState(preTurnTrackerState);
 
         if (controller.signal.aborted || isAbortError(err)) {
           renderer.renderInfo("Turn cancelled (history rolled back).");
         } else if (err instanceof Error && err.name === "TimeoutError") {
           renderer.renderError(
-            `Model turn timed out after ${Math.round(DEFAULT_TURN_TIMEOUT_MS / 1000)}s.`,
+            `Model turn timed out after ${Math.round(DEFAULT_TURN_TIMEOUT_MS / 1000)}s (history rolled back).`,
           );
         } else {
-          renderer.renderError(err instanceof Error ? err.message : String(err));
+          renderer.renderError(
+            `${err instanceof Error ? err.message : String(err)} (history rolled back)`,
+          );
         }
       } finally {
         activeTurnController = null;

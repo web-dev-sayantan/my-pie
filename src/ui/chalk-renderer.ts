@@ -1,6 +1,7 @@
 import { stripVTControlCharacters } from "node:util";
 import chalk from "chalk";
-import type { LoopEvent, TokenUsage } from "../types.js";
+import type { ContextBreakdown } from "../context.js";
+import type { ContextSnapshot, LoopEvent, TokenUsage } from "../types.js";
 import type { BannerInfo, Renderer } from "./renderer.js";
 
 export interface WritableOutput {
@@ -16,6 +17,12 @@ export interface ChalkRendererOptions {
 
 function formatNumber(n: number): string {
   return n.toLocaleString("en-US");
+}
+
+function formatCompactTokens(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
+  return String(n);
 }
 
 function formatToolArgs(input: unknown): string {
@@ -73,7 +80,10 @@ function formatToolOutputLines(
   };
 }
 
-function formatUsageLine(usage: TokenUsage): string {
+function formatUsageLine(
+  usage: TokenUsage,
+  context?: ContextSnapshot,
+): string {
   const parts = [
     chalk.dim(`in ${formatNumber(usage.inputTokens)}`),
     chalk.dim(`out ${formatNumber(usage.outputTokens)}`),
@@ -85,6 +95,17 @@ function formatUsageLine(usage: TokenUsage): string {
       usage.cacheReadTokens > 0 ? chalk.green(readText) : chalk.dim(readText),
     );
     parts.push(chalk.dim(`cache write ${formatNumber(usage.cacheWriteTokens)}`));
+  }
+
+  if (context) {
+    const ctxText = `ctx ${formatCompactTokens(context.usedTokens)}/${formatCompactTokens(context.limitTokens)} (${context.percent}%)`;
+    const styledCtx =
+      context.percent >= 80
+        ? chalk.red(ctxText)
+        : context.percent >= 65
+          ? chalk.yellow(ctxText)
+          : chalk.dim(ctxText);
+    parts.push(styledCtx);
   }
 
   return `${chalk.dim("↳")} ${parts.join(chalk.dim(" · "))}`;
@@ -127,6 +148,7 @@ export function createChalkRenderer(
         `${chalk.dim("provider:")} ${chalk.cyan(info.providerId)}`,
         `${chalk.dim("model:")} ${chalk.white(info.model)}`,
         `${chalk.dim("cache:")} ${info.promptCaching ? chalk.green("on") : chalk.yellow("off")}`,
+        `${chalk.dim("ctx:")} ${chalk.white(formatCompactTokens(info.contextWindow))}`,
         `${chalk.dim("tools:")} ${chalk.white(String(info.exposedToolCount))}`,
       ].join(chalk.dim("  |  "));
 
@@ -134,7 +156,7 @@ export function createChalkRenderer(
       writeLine(
         out,
         chalk.dim(
-          "Commands: /use <provider> [model] · /models · /model <name> · /cache on|off · /clear · /exit",
+          "Commands: /use <provider> [model] · /models · /model <name> · /context [size] · /compact [--summarize] · /restore · /cache on|off · /clear · /exit",
         ),
       );
       writeLine(out, chalk.dim("─".repeat(72)));
@@ -203,9 +225,26 @@ export function createChalkRenderer(
           break;
         }
 
+        case "compaction": {
+          flushStreamLine();
+          const details: string[] = [];
+          if (event.clearedToolResults > 0) {
+            details.push(`cleared ${event.clearedToolResults} tool outputs`);
+          }
+          if (event.summarizedMessages > 0) {
+            details.push(`summarized ${event.summarizedMessages} messages`);
+          }
+          const detailText = details.length > 0 ? ` (${details.join(", ")})` : "";
+          writeLine(
+            out,
+            `\n  ${chalk.magenta("⚡")} ${chalk.magenta(`compacted [${event.stage}]`)} ${chalk.dim(`${formatCompactTokens(event.beforeTokens)} → ${formatCompactTokens(event.afterTokens)} tokens${detailText}`)}`,
+          );
+          break;
+        }
+
         case "turn_end":
           flushStreamLine();
-          writeLine(out, `  ${formatUsageLine(event.usage)}`);
+          writeLine(out, `  ${formatUsageLine(event.usage, event.context)}`);
           break;
 
         case "max_iterations":
@@ -243,6 +282,45 @@ export function createChalkRenderer(
       }
       if (models.length > limit) {
         writeLine(out, chalk.dim(`  … and ${models.length - limit} more`));
+      }
+      writeLine(out);
+    },
+
+    renderContext(info: ContextBreakdown, thresholdRatio: number): void {
+      flushStreamLine();
+      const barWidth = 24;
+      const filled = Math.min(
+        barWidth,
+        Math.round((info.percent / 100) * barWidth),
+      );
+      const barColor =
+        info.percent >= 80
+          ? chalk.red
+          : info.percent >= 65
+            ? chalk.yellow
+            : chalk.green;
+      const bar = `${barColor("█".repeat(filled))}${chalk.dim("░".repeat(barWidth - filled))}`;
+
+      writeLine(
+        out,
+        `\n${chalk.bold("Context Window")}  ${bar}  ${barColor(`${info.percent}%`)} ${chalk.dim(`(${formatCompactTokens(info.totalTokens)} / ${formatCompactTokens(info.limitTokens)})`)}`,
+      );
+      writeLine(
+        out,
+        `  ${chalk.dim("system:")} ~${formatCompactTokens(info.systemTokens)}   ${chalk.dim("tools:")} ~${formatCompactTokens(info.toolTokens)}   ${chalk.dim("messages:")} ~${formatCompactTokens(info.messageTokens)}`,
+      );
+      writeLine(
+        out,
+        `  ${chalk.dim("auto-compact at:")} ${Math.round(thresholdRatio * 100)}%   ${chalk.dim("source:")} ${info.source}`,
+      );
+      if (info.compactions.count > 0) {
+        const restoreHint = info.canRestore
+          ? `   ${chalk.dim("(/restore available)")}`
+          : "";
+        writeLine(
+          out,
+          `  ${chalk.dim("compactions:")} ${info.compactions.count}   ${chalk.dim("saved:")} ~${formatCompactTokens(info.compactions.tokensSaved)} tokens   ${chalk.dim("cleared tools:")} ${info.compactions.clearedToolResults}${restoreHint}`,
+        );
       }
       writeLine(out);
     },
