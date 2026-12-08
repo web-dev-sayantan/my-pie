@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>TabSplit — Cafe Bill Splitter</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <main class="receipt-stage">
+      <section class="receipt-card" aria-label="Cafe bill splitter">
+        <header class="receipt-header">
+          <div>
+            <h1 class="brand-title">TabSplit</h1>
+            <p class="brand-subtitle">Local cafe receipt &amp; tip calculator</p>
+          </div>
+          <button
+            id="theme-toggle"
+            class="theme-btn"
+            type="button"
+            aria-pressed="false"
+          >
+            Evening Mode
+          </button>
+        </header>
+
+        <div class="perforation" aria-hidden="true"></div>
+
+        <section class="items-section" aria-label="Order items">
+          <div class="section-head">
+            <h2>Order items</h2>
+            <span id="item-count" class="count-note">3 items</span>
+          </div>
+          <ul id="item-list" class="item-list"></ul>
+
+          <form id="add-item-form" class="add-form">
+            <input
+              id="item-name"
+              type="text"
+              placeholder="Item name (e.g. Matcha Latte)"
+              required
+            />
+            <input
+              id="item-price"
+              type="number"
+              step="0.50"
+              min="0.50"
+              placeholder="$"
+              required
+            />
+            <button type="submit" class="add-btn">Add</button>
+          </form>
+        </section>
+
+        <div class="perforation" aria-hidden="true"></div>
+
+        <section class="controls-grid" aria-label="Tip and split settings">
+          <div class="control-block">
+            <span class="control-label">Tip percentage</span>
+            <div class="tip-group" role="group" aria-label="Choose tip">
+              <button type="button" class="tip-btn" data-tip="0">0%</button>
+              <button type="button" class="tip-btn" data-tip="10">10%</button>
+              <button type="button" class="tip-btn active" data-tip="15">
+                15%
+              </button>
+              <button type="button" class="tip-btn" data-tip="20">20%</button>
+            </div>
+          </div>
+
+          <div class="control-block">
+            <span class="control-label">Split between</span>
+            <div class="stepper">
+              <button
+                id="people-dec"
+                type="button"
+                class="step-btn"
+                aria-label="Fewer people"
+              >
+                -
+              </button>
+              <span id="people-count" class="people-value">2</span>
+              <button
+                id="people-inc"
+                type="button"
+                class="step-btn"
+                aria-label="More people"
+              >
+                +
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <section class="summary-box" aria-live="polite">
+          <div class="summary-row">
+            <span>Subtotal</span>
+            <strong id="subtotal-value">$0.00</strong>
+          </div>
+          <div class="summary-row">
+            <span id="tip-label">Tip (15%)</span>
+            <strong id="tip-value">$0.00</strong>
+          </div>
+          <div class="summary-divider"></div>
+          <div class="summary-row total-row">
+            <span>Grand Total</span>
+            <strong id="total-value">$0.00</strong>
+          </div>
+          <div class="summary-row split-row">
+            <span>Each person pays</span>
+            <strong id="per-person-value">$0.00</strong>
+          </div>
+        </section>
+      </section>
+    </main>
+
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>

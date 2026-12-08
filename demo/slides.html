@@ -1,0 +1,1172 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Peeling Off the Magic — $0 On-Device Coding Agent (my-pie)</title>
+    <style>
+      :root {
+        --bg: #f6f8fb;
+        --surface: #ffffff;
+        --ink: #0f172a;
+        --muted: #475569;
+        --line: #d6dee9;
+        --cobalt: #1d4ed8;
+        --cobalt-soft: #eff6ff;
+        --amber: #b45309;
+        --amber-soft: #fffbeb;
+        --amber-border: #fcd34d;
+        --emerald: #047857;
+        --emerald-soft: #ecfdf5;
+        --emerald-border: #6ee7b7;
+        --mono: "SF Mono", "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace;
+        --sans: "Avenir Next", "Helvetica Neue", system-ui, -apple-system, sans-serif;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        height: 100%;
+        background: var(--bg);
+        color: var(--ink);
+        font-family: var(--sans);
+        overflow: hidden;
+        -webkit-font-smoothing: antialiased;
+      }
+
+      .deck {
+        position: relative;
+        width: 100vw;
+        height: 100vh;
+      }
+
+      .slide {
+        position: absolute;
+        inset: 0;
+        display: none;
+        flex-direction: column;
+        justify-content: center;
+        padding: clamp(36px, 5.5vh, 68px) clamp(44px, 6.5vw, 108px) 84px;
+        background: var(--bg);
+      }
+
+      .slide.active {
+        display: flex;
+      }
+
+      .slide-inner {
+        width: 100%;
+        max-width: 1180px;
+        margin: 0 auto;
+      }
+
+      .act-tag {
+        display: inline-block;
+        font-size: 0.95rem;
+        font-weight: 600;
+        color: var(--cobalt);
+        margin-bottom: 14px;
+        letter-spacing: -0.01em;
+      }
+
+      .act-tag.illusion {
+        color: var(--amber);
+      }
+
+      .act-tag.local {
+        color: var(--emerald);
+      }
+
+      h1 {
+        margin: 0 0 20px;
+        font-size: clamp(2.5rem, 5.4vw, 4.7rem);
+        font-weight: 700;
+        line-height: 1.04;
+        letter-spacing: -0.035em;
+        max-width: 18ch;
+      }
+
+      h2 {
+        margin: 0 0 22px;
+        font-size: clamp(2rem, 4vw, 3.35rem);
+        font-weight: 700;
+        line-height: 1.1;
+        letter-spacing: -0.03em;
+        max-width: 24ch;
+      }
+
+      .lead {
+        margin: 0;
+        font-size: clamp(1.18rem, 1.9vw, 1.65rem);
+        line-height: 1.48;
+        color: var(--muted);
+        max-width: 56ch;
+      }
+
+      .hero-meta {
+        margin-top: 38px;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 14px;
+      }
+
+      .badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        padding: 10px 16px;
+        border-radius: 999px;
+        border: 1px solid var(--line);
+        background: var(--surface);
+        font-size: 1rem;
+        font-weight: 600;
+        color: var(--ink);
+      }
+
+      .badge.green {
+        background: var(--emerald-soft);
+        border-color: var(--emerald-border);
+        color: var(--emerald);
+      }
+
+      .badge.blue {
+        background: var(--cobalt-soft);
+        border-color: #bfdbfe;
+        color: var(--cobalt);
+      }
+
+      /* Two-column comparison (Illusion vs Reality) */
+      .compare-grid {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 28px;
+        margin-top: 28px;
+        align-items: stretch;
+      }
+
+      .panel {
+        background: var(--surface);
+        border: 1px solid var(--line);
+        border-radius: 16px;
+        padding: 28px 30px;
+        display: flex;
+        flex-direction: column;
+        gap: 14px;
+      }
+
+      .panel.illusion {
+        background: var(--amber-soft);
+        border-color: var(--amber-border);
+      }
+
+      .panel.reality {
+        background: var(--cobalt-soft);
+        border-color: #93c5fd;
+      }
+
+      .panel.local {
+        background: var(--emerald-soft);
+        border-color: var(--emerald-border);
+      }
+
+      .panel-title {
+        font-size: 1.15rem;
+        font-weight: 700;
+        margin: 0;
+      }
+
+      .panel.illusion .panel-title {
+        color: var(--amber);
+      }
+
+      .panel.reality .panel-title {
+        color: var(--cobalt);
+      }
+
+      .panel.local .panel-title {
+        color: var(--emerald);
+      }
+
+      .panel p {
+        margin: 0;
+        font-size: clamp(1.05rem, 1.45vw, 1.28rem);
+        line-height: 1.5;
+        color: var(--ink);
+      }
+
+      .panel ul {
+        margin: 4px 0 0;
+        padding-left: 20px;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        font-size: clamp(1.02rem, 1.35vw, 1.22rem);
+        line-height: 1.45;
+      }
+
+      /* Dark stage divider slide */
+      .slide.stage-turn {
+        background: var(--ink);
+        color: #f8fafc;
+      }
+
+      .slide.stage-turn .lead {
+        color: #cbd5e1;
+      }
+
+      .slide.stage-turn .act-tag {
+        color: #93c5fd;
+      }
+
+      /* Live Demo Cue Box */
+      .demo-cue {
+        margin-top: 28px;
+        background: var(--surface);
+        border: 2px solid var(--cobalt);
+        border-radius: 16px;
+        padding: 24px 28px;
+        display: grid;
+        grid-template-columns: 1fr auto;
+        gap: 20px;
+        align-items: center;
+      }
+
+      .demo-cue-label {
+        font-weight: 700;
+        font-size: 1.15rem;
+        color: var(--cobalt);
+        margin-bottom: 6px;
+      }
+
+      .cmd {
+        font-family: var(--mono);
+        font-size: clamp(0.95rem, 1.3vw, 1.15rem);
+        background: #0f172a;
+        color: #e2e8f0;
+        padding: 12px 16px;
+        border-radius: 10px;
+        display: inline-block;
+      }
+
+      /* Diagram frame */
+      .diagram-box {
+        margin-top: 24px;
+        background: var(--surface);
+        border: 1px solid var(--line);
+        border-radius: 16px;
+        padding: 24px;
+      }
+
+      .diagram-box svg {
+        width: 100%;
+        height: auto;
+        display: block;
+      }
+
+      /* 5-tool row */
+      .five-grid {
+        display: grid;
+        grid-template-columns: repeat(5, 1fr);
+        gap: 16px;
+        margin-top: 28px;
+      }
+
+      .tool-tile {
+        background: var(--surface);
+        border: 1px solid var(--line);
+        border-radius: 14px;
+        padding: 22px 18px;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+
+      .tool-name {
+        font-family: var(--mono);
+        font-size: 1.05rem;
+        font-weight: 700;
+        color: var(--cobalt);
+      }
+
+      .tool-human {
+        font-size: 1.15rem;
+        font-weight: 700;
+        color: var(--ink);
+      }
+
+      .tool-desc {
+        font-size: 0.96rem;
+        line-height: 1.45;
+        color: var(--muted);
+      }
+
+      /* Code snippet (short, projector-sized) */
+      .code-block {
+        margin-top: 22px;
+        background: #0f172a;
+        color: #f1f5f9;
+        border-radius: 14px;
+        padding: 22px 26px;
+        font-family: var(--mono);
+        font-size: clamp(0.96rem, 1.32vw, 1.18rem);
+        line-height: 1.62;
+        overflow-x: auto;
+      }
+
+      .code-block .hl {
+        color: #fbbf24;
+        font-weight: 700;
+      }
+
+      .code-block .cm {
+        color: #94a3b8;
+      }
+
+      .code-block .kw {
+        color: #93c5fd;
+      }
+
+      /* Interactive Compaction Simulator on Slide 9 */
+      .compact-sim {
+        margin-top: 24px;
+        background: var(--surface);
+        border: 1px solid var(--line);
+        border-radius: 16px;
+        padding: 26px 28px;
+      }
+
+      .bar-header {
+        display: flex;
+        justify-content: space-between;
+        align-items: baseline;
+        margin-bottom: 12px;
+        font-size: 1.1rem;
+        font-weight: 600;
+      }
+
+      .bar-track {
+        position: relative;
+        height: 36px;
+        background: #e2e8f0;
+        border-radius: 10px;
+        overflow: hidden;
+      }
+
+      .bar-fill {
+        height: 100%;
+        width: 83%;
+        background: var(--amber);
+        border-radius: 10px;
+        transition: width 550ms cubic-bezier(0.22, 1, 0.36, 1),
+          background-color 350ms ease;
+      }
+
+      .bar-fill.compacted {
+        width: 14%;
+        background: var(--emerald);
+      }
+
+      .bar-threshold {
+        position: absolute;
+        left: 80%;
+        top: 0;
+        bottom: 0;
+        width: 2px;
+        background: var(--ink);
+      }
+
+      .sim-actions {
+        margin-top: 18px;
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 12px;
+      }
+
+      .sim-btn {
+        border: 1px solid var(--cobalt);
+        background: var(--cobalt);
+        color: #ffffff;
+        font-size: 1rem;
+        font-weight: 600;
+        padding: 10px 18px;
+        border-radius: 10px;
+        cursor: pointer;
+      }
+
+      .sim-btn.secondary {
+        background: var(--surface);
+        color: var(--ink);
+        border-color: var(--line);
+      }
+
+      .sim-note {
+        font-size: 1rem;
+        color: var(--muted);
+      }
+
+      /* Architecture 4-block strip */
+      .stack-grid {
+        display: grid;
+        grid-template-columns: repeat(4, 1fr);
+        gap: 18px;
+        margin-top: 28px;
+      }
+
+      .stack-card {
+        background: var(--surface);
+        border: 1px solid var(--line);
+        border-radius: 14px;
+        padding: 22px;
+      }
+
+      .stack-file {
+        font-family: var(--mono);
+        font-size: 0.92rem;
+        color: var(--cobalt);
+        margin-bottom: 8px;
+      }
+
+      .stack-card h3 {
+        margin: 0 0 8px;
+        font-size: 1.2rem;
+      }
+
+      .stack-card p {
+        margin: 0;
+        font-size: 0.98rem;
+        line-height: 1.45;
+        color: var(--muted);
+      }
+
+      /* Takeaways */
+      .takeaway-list {
+        margin-top: 26px;
+        display: grid;
+        gap: 16px;
+      }
+
+      .takeaway-item {
+        background: var(--surface);
+        border: 1px solid var(--line);
+        border-left: 5px solid var(--cobalt);
+        border-radius: 12px;
+        padding: 20px 24px;
+      }
+
+      .takeaway-item strong {
+        display: block;
+        font-size: 1.22rem;
+        margin-bottom: 4px;
+      }
+
+      .takeaway-item span {
+        font-size: 1.05rem;
+        color: var(--muted);
+      }
+
+      /* Bottom chrome */
+      .chrome {
+        position: fixed;
+        left: 0;
+        right: 0;
+        bottom: 0;
+        height: 54px;
+        padding: 0 28px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        font-size: 0.9rem;
+        color: var(--muted);
+        background: rgba(246, 248, 251, 0.92);
+        border-top: 1px solid var(--line);
+        z-index: 20;
+      }
+
+      .chrome.dark {
+        background: rgba(15, 23, 42, 0.92);
+        color: #94a3b8;
+        border-top-color: #1e293b;
+      }
+
+      .chrome-controls {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+
+      .chrome-btn {
+        border: 1px solid var(--line);
+        background: var(--surface);
+        color: var(--ink);
+        border-radius: 8px;
+        padding: 5px 10px;
+        font-size: 0.85rem;
+        font-weight: 600;
+        cursor: pointer;
+      }
+
+      .chrome.dark .chrome-btn {
+        background: #1e293b;
+        color: #f8fafc;
+        border-color: #334155;
+      }
+
+      .progress-bar {
+        position: fixed;
+        left: 0;
+        bottom: 0;
+        height: 4px;
+        background: var(--cobalt);
+        transition: width 220ms ease;
+        z-index: 30;
+      }
+
+      /* Speaker notes drawer */
+      .notes-drawer {
+        position: fixed;
+        left: 24px;
+        right: 24px;
+        bottom: 64px;
+        background: #0f172a;
+        color: #f8fafc;
+        border-radius: 14px;
+        padding: 18px 22px;
+        box-shadow: 0 20px 50px rgba(15, 23, 42, 0.35);
+        display: none;
+        z-index: 40;
+        max-height: 30vh;
+        overflow-y: auto;
+      }
+
+      .notes-drawer.open {
+        display: block;
+      }
+
+      .notes-head {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        margin-bottom: 8px;
+        font-size: 0.88rem;
+        color: #93c5fd;
+        font-weight: 700;
+      }
+
+      .notes-body {
+        margin: 0;
+        font-size: 1rem;
+        line-height: 1.5;
+        color: #e2e8f0;
+      }
+
+      /* Overview grid */
+      .overview {
+        position: fixed;
+        inset: 0;
+        background: rgba(15, 23, 42, 0.94);
+        padding: 40px;
+        display: none;
+        z-index: 50;
+        overflow-y: auto;
+      }
+
+      .overview.open {
+        display: block;
+      }
+
+      .overview-grid {
+        max-width: 1120px;
+        margin: 20px auto 0;
+        display: grid;
+        grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
+        gap: 16px;
+      }
+
+      .overview-card {
+        background: #1e293b;
+        color: #f8fafc;
+        border: 2px solid transparent;
+        border-radius: 12px;
+        padding: 16px;
+        text-align: left;
+        cursor: pointer;
+      }
+
+      .overview-card.current {
+        border-color: #60a5fa;
+      }
+
+      .overview-num {
+        font-family: var(--mono);
+        font-size: 0.85rem;
+        color: #93c5fd;
+        margin-bottom: 6px;
+      }
+
+      .overview-title {
+        font-size: 1rem;
+        font-weight: 700;
+        line-height: 1.3;
+      }
+
+      @media (max-width: 900px) {
+        .compare-grid,
+        .five-grid,
+        .stack-grid,
+        .demo-cue {
+          grid-template-columns: 1fr;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main class="deck" id="deck">
+      <!-- SLIDE 1: Title -->
+      <section
+        class="slide active"
+        data-title="Peeling Off the Magic"
+        data-notes="00:00–01:00 | Welcome everyone! Today's goal: first show you a $0, 100% on-device AI coding agent solving a real visual bug right on this laptop — and then ruin the magic trick so you'll never look at Claude Code, Cursor, or ChatGPT the same way again."
+      >
+        <div class="slide-inner">
+          <div class="act-tag local">Live On-Device Demo · 30 Minutes</div>
+          <h1>Peeling Off the Magic</h1>
+          <p class="lead">
+            A $0, 100% on-device AI coding harness — and the four simple tricks
+            hiding behind every "magical" AI app you use today.
+          </p>
+          <div class="hero-meta">
+            <span class="badge green">Cost: $0.00</span>
+            <span class="badge blue">Endpoint: 127.0.0.1:8000 (oMLX)</span>
+            <span class="badge">Model: Qwen3.6-35B-A3B</span>
+            <span class="badge">Harness: my-pie</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- SLIDE 2: The Challenge -->
+      <section
+        class="slide"
+        data-title="What if it never left your laptop?"
+        data-notes="01:00–02:30 | Set the contrast. Since we're on a Teams call I can't flip Airplane Mode without dropping you all — instead, keep your eye on 127.0.0.1:8000 in my terminal. Loopback traffic physically never leaves this Mac."
+      >
+        <div class="slide-inner">
+          <div class="act-tag">The Challenge</div>
+          <h2>What if your coding agent never left your laptop?</h2>
+          <div class="compare-grid">
+            <div class="panel illusion">
+              <h3 class="panel-title">Everyday AI Coding Apps</h3>
+              <ul>
+                <li>$20–$200/month cloud subscriptions &amp; API bills</li>
+                <li>Every file and terminal log sent to remote servers</li>
+                <li>Feels like an opaque black box of proprietary magic</li>
+              </ul>
+            </div>
+            <div class="panel local">
+              <h3 class="panel-title">Today's Live Setup (my-pie + oMLX)</h3>
+              <ul>
+                <li>$0.00 — zero API keys, zero cloud calls</li>
+                <li>100% on-device at <code>127.0.0.1:8000</code> (Qwen3.6-35B-A3B)</li>
+                <li>~2,000 lines of plain code we can open up and understand</li>
+              </ul>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- SLIDE 3: Act I Live Demo Cue -->
+      <section
+        class="slide"
+        data-title="Act I: First, Let's See the Magic"
+        data-notes="02:30–08:00 | SWITCH TO BROWSER + TERMINAL. 1) Show TabSplit in browser: click 20% tip (bill shrinks!) and click Evening Mode (nothing happens). 2) Run my-pie against demo/sandbox-app with oMLX logs visible on the right. 3) Paste the bug-fix prompt. 4) Refresh browser -> fixed! 5) Ask audience for one quick visual tweak (e.g. a new cafe name or item) to prove it's live."
+      >
+        <div class="slide-inner">
+          <div class="act-tag illusion">Act I · The Illusion</div>
+          <h2>First, let's see the magic in action.</h2>
+          <p class="lead">
+            We have a tiny local cafe bill splitter (<strong>TabSplit</strong>)
+            with two obvious bugs: tipping makes the bill <em>shrink</em>, and
+            Evening Mode doesn't work. Let's ask our offline laptop agent to fix
+            it.
+          </p>
+          <div class="demo-cue">
+            <div>
+              <div class="demo-cue-label">Live Switch: Browser + Terminal + oMLX Logs</div>
+              <div class="cmd">
+                pnpm start -- --cwd demo/sandbox-app --db demo/demo.db
+              </div>
+            </div>
+            <span class="badge green">Watch 127.0.0.1:8000</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- SLIDE 4: Act II Divider -->
+      <section
+        class="slide stage-turn"
+        data-title="Act II: Now Let's Ruin the Magic Trick"
+        data-notes="08:00–09:00 | Pause and land the transition. That looked like a little software engineer living inside my terminal. For the next 12 minutes, we're going to peel the casing off and break 4 myths about how AI apps really work."
+      >
+        <div class="slide-inner">
+          <div class="act-tag">Act II · Peeling Off the Magic</div>
+          <h1>Now let's ruin the magic trick.</h1>
+          <p class="lead">
+            Every "magical" coding harness — Claude Code, Cursor, Codex, or
+            my-pie — runs on the exact same four simple ideas.
+          </p>
+        </div>
+      </section>
+
+      <!-- SLIDE 5: Myth #1 — Brain in a Jar -->
+      <section
+        class="slide"
+        data-title="Myth 1: The AI controls my computer"
+        data-notes="09:00–11:00 | Myth #1 is the biggest aha moment for mixed crowds. An LLM is literally a brain in a jar that can only write text. It has ZERO fingers. The harness is the messenger standing outside the jar."
+      >
+        <div class="slide-inner">
+          <div class="act-tag illusion">Myth #1 of 4</div>
+          <h2>"The AI is opening my files and running commands."</h2>
+          <div class="compare-grid">
+            <div class="panel illusion">
+              <h3 class="panel-title">What it feels like</h3>
+              <p>
+                An autonomous agent is exploring folders, editing files, and
+                typing commands inside your computer.
+              </p>
+            </div>
+            <div class="panel reality">
+              <h3 class="panel-title">What's actually happening</h3>
+              <p>
+                The AI is a <strong>brain in a jar</strong>. It can only output
+                text. It hands your laptop a sticky note saying
+                <em>"Please read app.js"</em> — <strong>your laptop</strong>
+                does the work and passes the answer back.
+              </p>
+            </div>
+          </div>
+          <div class="diagram-box" aria-label="Brain in a jar loop diagram">
+            <svg viewBox="0 0 980 150" role="img">
+              <rect x="20" y="30" width="240" height="90" rx="14" fill="#fffbeb" stroke="#f59e0b" stroke-width="2" />
+              <text x="140" y="68" text-anchor="middle" font-size="20" font-weight="700" fill="#92400e">Local LLM Brain</text>
+              <text x="140" y="96" text-anchor="middle" font-size="15" fill="#78350f">Text in -> Text out only</text>
+
+              <rect x="370" y="30" width="240" height="90" rx="14" fill="#eff6ff" stroke="#1d4ed8" stroke-width="2" />
+              <text x="490" y="68" text-anchor="middle" font-size="20" font-weight="700" fill="#1e3a8a">The Harness Loop</text>
+              <text x="490" y="96" text-anchor="middle" font-size="15" fill="#1d4ed8">while (asks_for_tool)</text>
+
+              <rect x="720" y="30" width="240" height="90" rx="14" fill="#ecfdf5" stroke="#047857" stroke-width="2" />
+              <text x="840" y="68" text-anchor="middle" font-size="20" font-weight="700" fill="#065f46">Your Laptop</text>
+              <text x="840" y="96" text-anchor="middle" font-size="15" fill="#047857">Reads files &amp; runs commands</text>
+
+              <path d="M 260 58 L 366 58" stroke="#b45309" stroke-width="2.5" fill="none" />
+              <polygon points="366,58 356,52 356,64" fill="#b45309" />
+              <text x="313" y="48" text-anchor="middle" font-size="13" font-weight="600" fill="#b45309">sticky note</text>
+
+              <path d="M 366 94 L 260 94" stroke="#1d4ed8" stroke-width="2.5" fill="none" />
+              <polygon points="260,94 270,88 270,100" fill="#1d4ed8" />
+              <text x="313" y="114" text-anchor="middle" font-size="13" font-weight="600" fill="#1d4ed8">result text</text>
+
+              <path d="M 610 58 L 716 58" stroke="#047857" stroke-width="2.5" fill="none" />
+              <polygon points="716,58 706,52 706,64" fill="#047857" />
+              <text x="663" y="48" text-anchor="middle" font-size="13" font-weight="600" fill="#047857">execute</text>
+
+              <path d="M 716 94 L 610 94" stroke="#047857" stroke-width="2.5" fill="none" />
+              <polygon points="610,94 620,88 620,100" fill="#047857" />
+              <text x="663" y="114" text-anchor="middle" font-size="13" font-weight="600" fill="#047857">file contents</text>
+            </svg>
+          </div>
+        </div>
+      </section>
+
+      <!-- SLIDE 6: Glass Box X-Ray Cue -->
+      <section
+        class="slide"
+        data-title="Live Reveal: Glass Box X-Ray"
+        data-notes="11:00–14:30 | SWITCH TO TERMINAL and run `pnpm demo:xray -- --step`. Press Enter between beats while narrating: Call #1 (stateless!) -> Sticky note (stop_reason = tool_use!) -> Laptop executes read_file -> Call #2 (entire history re-sent!) -> stop_reason = end_turn."
+      >
+        <div class="slide-inner">
+          <div class="act-tag">Live X-Ray · Inside the Loop</div>
+          <h2>The entire "agent" is one 15-line loop.</h2>
+          <pre class="code-block"><span class="kw">while</span> (iterations &lt; maxIterations) {
+  <span class="kw">const</span> reply = <span class="kw">await</span> askBrain(system, tools, messages);
+  messages.push(reply);
+
+  <span class="hl">if (reply.stopReason !== "tool_use") return;</span>  <span class="cm">// Done!</span>
+
+  <span class="kw">const</span> results = <span class="kw">await</span> laptopRunsTools(reply.toolCalls);
+  messages.push(results);  <span class="cm">// Hand results back &amp; loop again</span>
+}</pre>
+          <div class="demo-cue">
+            <div>
+              <div class="demo-cue-label">Live Switch: Run the Glass-Box X-Ray</div>
+              <div class="cmd">pnpm demo:xray -- --step</div>
+            </div>
+            <span class="badge blue">src/loop.ts</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- SLIDE 7: Myth #2 — 5 Hands -->
+      <section
+        class="slide"
+        data-title="Myth 2: It has hundreds of superpowers"
+        data-notes="14:30–16:30 | People assume Claude Code or Cursor has 200 secret AI tools. Actually, fewer tools make models SMARTER — especially local models where huge tool menus waste memory and cause confusion. my-pie gives the brain just 5 hands, and read_file can even see images."
+      >
+        <div class="slide-inner">
+          <div class="act-tag illusion">Myth #2 of 4</div>
+          <h2>You don't need 50 AI tools. You need 5 good hands.</h2>
+          <p class="lead">
+            Giving a local model dozens of cluttered gadgets confuses it and
+            burns memory. Five focused tools cover almost every coding task.
+          </p>
+          <div class="five-grid">
+            <div class="tool-tile">
+              <div class="tool-name">read_file</div>
+              <div class="tool-human">Eyes</div>
+              <div class="tool-desc">Reads code lines — and PNG/JPEG screenshots.</div>
+            </div>
+            <div class="tool-tile">
+              <div class="tool-name">write_file</div>
+              <div class="tool-human">Blank Page</div>
+              <div class="tool-desc">Creates or replaces files safely inside the project.</div>
+            </div>
+            <div class="tool-tile">
+              <div class="tool-name">edit_file</div>
+              <div class="tool-human">Precision Scalpel</div>
+              <div class="tool-desc">Exact search-and-replace so small models rarely break syntax.</div>
+            </div>
+            <div class="tool-tile">
+              <div class="tool-name">grep</div>
+              <div class="tool-human">Flashlight</div>
+              <div class="tool-desc">Finds matching text across the project without changing anything.</div>
+            </div>
+            <div class="tool-tile">
+              <div class="tool-name">bash</div>
+              <div class="tool-human">Workbench</div>
+              <div class="tool-desc">Runs tests, git, scripts, and checks so the AI can self-correct.</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- SLIDE 8: Myth #3 — Total Amnesia -->
+      <section
+        class="slide"
+        data-title="Myth 3: It remembers our conversation"
+        data-notes="16:30–18:30 | Myth #3 surprises almost everyone. Every AI chat is '50 First Dates'. On turn 10, the harness re-sends turns 1 through 9 all over again. That's why long chats get slower — and why local models need smart desk cleanup."
+      >
+        <div class="slide-inner">
+          <div class="act-tag illusion">Myth #3 of 4</div>
+          <h2>"The AI remembers everything we talked about."</h2>
+          <div class="compare-grid">
+            <div class="panel illusion">
+              <h3 class="panel-title">What it feels like</h3>
+              <p>
+                You're having a continuous conversation with an assistant that
+                remembers your project from earlier messages.
+              </p>
+            </div>
+            <div class="panel reality">
+              <h3 class="panel-title">The reality: Total Amnesia</h3>
+              <p>
+                Every single turn, the harness quietly
+                <strong>re-sends the entire transcript from page 1</strong>.
+                <br /><br />
+                <strong>Prompt Cache</strong> = putting a bookmark on pages
+                already read.<br />
+                <strong>Compaction</strong> = tossing old scratch paper while
+                keeping your final decisions.
+              </p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- SLIDE 9: Interactive Compaction + Live Cue -->
+      <section
+        class="slide"
+        data-title="Live Reveal: Cleaning the Desk for $0"
+        data-notes="18:30–20:30 | Click the button right here on the slide to show the idea visually, then switch to terminal and run `pnpm start -- --db demo/demo.db --resume demo_compact`, type `/context`, then `/compact`, then `/restore`. Zero LLM calls, instant cleanup!"
+      >
+        <div class="slide-inner">
+          <div class="act-tag">Live Reveal · Context Survival</div>
+          <h2>Toss stale tool dumps first — zero AI cost, instant undo.</h2>
+          <div class="compact-sim">
+            <div class="bar-header">
+              <span id="sim-status">Desk clutter: 13,600 / 16,384 tokens (83% — over 80% threshold!)</span>
+              <span id="sim-cost" style="color: var(--emerald)">LLM cost: $0.00</span>
+            </div>
+            <div class="bar-track">
+              <div class="bar-fill" id="sim-bar"></div>
+              <div class="bar-threshold" title="80% high-water threshold"></div>
+            </div>
+            <div class="sim-actions">
+              <button class="sim-btn" id="btn-compact" type="button">
+                Run /compact (Mask Old Tool Outputs)
+              </button>
+              <button class="sim-btn secondary" id="btn-restore" type="button">
+                Run /restore (Instant Undo)
+              </button>
+              <span class="sim-note" id="sim-note">
+                70–90% of context bloat is old file reads &amp; logs the AI already read.
+              </span>
+            </div>
+          </div>
+          <div class="demo-cue">
+            <div>
+              <div class="demo-cue-label">Live Switch: Real Pre-Seeded Session</div>
+              <div class="cmd">
+                pnpm start -- --db demo/demo.db --resume demo_compact
+              </div>
+            </div>
+            <span class="badge blue">/context -> /compact -> /restore</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- SLIDE 10: Myth #4 — Swappable Lightbulb & Crash Safety -->
+      <section
+        class="slide"
+        data-title="Myth 4: The magic belongs to Big Cloud"
+        data-notes="20:30–22:30 | Myth #4 brings it all home. Because the harness owns the loop, the 5 tools, and the local SQLite history file, the AI model is just a swappable lightbulb. Optional live flex: hit Ctrl+C during a run or show `/sessions` + `--continue`."
+      >
+        <div class="slide-inner">
+          <div class="act-tag illusion">Myth #4 of 4</div>
+          <h2>The brain is just a swappable lightbulb.</h2>
+          <p class="lead">
+            Your conversation, tools, and checkpoints live in one local SQLite
+            file on your disk — not trapped inside a vendor's cloud.
+          </p>
+          <div class="diagram-box" aria-label="Swappable model architecture">
+            <svg viewBox="0 0 980 185" role="img">
+              <rect x="20" y="25" width="460" height="135" rx="16" fill="#eff6ff" stroke="#1d4ed8" stroke-width="2" />
+              <text x="250" y="64" text-anchor="middle" font-size="22" font-weight="700" fill="#1e3a8a">Your Harness (my-pie)</text>
+              <text x="250" y="96" text-anchor="middle" font-size="16" fill="#1d4ed8">While Loop · 5 Core Tools · Context Cleaner</text>
+              <text x="250" y="128" text-anchor="middle" font-size="15" fill="#475569">Local SQLite file (crash-safe checkpoints &amp; resume)</text>
+
+              <path d="M 480 92 L 580 92" stroke="#0f172a" stroke-width="2.5" stroke-dasharray="6 4" />
+              <text x="530" y="80" text-anchor="middle" font-size="13" font-weight="700" fill="#0f172a">same</text>
+              <text x="530" y="112" text-anchor="middle" font-size="13" font-weight="700" fill="#0f172a">socket</text>
+
+              <rect x="585" y="16" width="370" height="44" rx="10" fill="#ecfdf5" stroke="#047857" stroke-width="2" />
+              <text x="770" y="44" text-anchor="middle" font-size="16" font-weight="700" fill="#065f46">oMLX · Qwen3.6-35B-A3B ($0, local)</text>
+
+              <rect x="585" y="72" width="370" height="44" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5" />
+              <text x="770" y="100" text-anchor="middle" font-size="16" font-weight="600" fill="#334155">Ollama · Local open-weight models ($0)</text>
+
+              <rect x="585" y="128" width="370" height="44" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5" />
+              <text x="770" y="156" text-anchor="middle" font-size="16" font-weight="600" fill="#334155">Claude / OpenAI / OpenRouter (optional)</text>
+            </svg>
+          </div>
+        </div>
+      </section>
+
+      <!-- SLIDE 11: The Whole Map -->
+      <section
+        class="slide"
+        data-title="The Entire Harness on One Page"
+        data-notes="22:30–23:30 | Zoom out so engineers and non-engineers alike see how shockingly compact a real production-grade harness is. Zero LangChain/framework magic, built-in Node SQLite, and 17 offline adversarial test suites."
+      >
+        <div class="slide-inner">
+          <div class="act-tag">Under the Hood · my-pie</div>
+          <h2>A complete coding harness in four clean pieces.</h2>
+          <div class="stack-grid">
+            <div class="stack-card">
+              <div class="stack-file">src/loop.ts</div>
+              <h3>1. The Loop</h3>
+              <p>Streams replies, executes tool calls, and stops when the brain says done.</p>
+            </div>
+            <div class="stack-card">
+              <div class="stack-file">src/tools.ts</div>
+              <h3>2. Five Hands</h3>
+              <p>Read (text + images), write, edit, grep, and safe shell execution.</p>
+            </div>
+            <div class="stack-card">
+              <div class="stack-file">src/context.ts</div>
+              <h3>3. Desk Cleaner</h3>
+              <p>Masks stale tool outputs for $0 first, summarizes only if needed.</p>
+            </div>
+            <div class="stack-card">
+              <div class="stack-file">src/store.ts</div>
+              <h3>4. Save File</h3>
+              <p>Built-in Node SQLite checkpoints so Ctrl+C or crashes never corrupt history.</p>
+            </div>
+          </div>
+          <div class="hero-meta">
+            <span class="badge">Zero agent frameworks</span>
+            <span class="badge green">Runs 100% locally on Apple Silicon</span>
+            <span class="badge blue">Verified offline with pnpm check</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- SLIDE 12: Closing Takeaways -->
+      <section
+        class="slide"
+        data-title="Once You See the Strings"
+        data-notes="23:30–25:00 | Wrap up with 3 practical habits everyone in the room can use today — even if they never write a line of harness code. Then open for 5 minutes of Q&A!"
+      >
+        <div class="slide-inner">
+          <div class="act-tag local">Act III · What Changes Tomorrow</div>
+          <h2>Once you see the strings, you use AI differently.</h2>
+          <div class="takeaway-list">
+            <div class="takeaway-item">
+              <strong>1. Start fresh or compact often</strong>
+              <span>Because the brain re-reads everything on every turn, a cluttered desk makes every AI slower and dumber.</span>
+            </div>
+            <div class="takeaway-item">
+              <strong>2. Give it a way to check its own work</strong>
+              <span>A model that can run one fast verification command self-corrects 10x better than one guessing blindly.</span>
+            </div>
+            <div class="takeaway-item">
+              <strong>3. Local, private, $0 AI is already practical</strong>
+              <span>A simple harness + a fast local model like Qwen3.6-35B-A3B on oMLX handles real daily workflows right on your laptop.</span>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Speaker Notes Drawer -->
+    <aside class="notes-drawer" id="notes-drawer" aria-live="polite">
+      <div class="notes-head">
+        <span id="notes-title">Speaker Notes</span>
+        <span>Press S to hide</span>
+      </div>
+      <p class="notes-body" id="notes-body"></p>
+    </aside>
+
+    <!-- Slide Overview Modal -->
+    <div class="overview" id="overview" aria-label="Slide overview">
+      <div style="max-width: 1120px; margin: 0 auto; display: flex; justify-content: space-between; color: #f8fafc; align-items: center;">
+        <strong style="font-size: 1.25rem">All Slides (Press G or Esc to close)</strong>
+      </div>
+      <div class="overview-grid" id="overview-grid"></div>
+    </div>
+
+    <!-- Bottom Controls -->
+    <footer class="chrome" id="chrome">
+      <span id="slide-counter">1 / 12 · Peeling Off the Magic</span>
+      <div class="chrome-controls">
+        <button class="chrome-btn" id="prev-btn" type="button">Prev</button>
+        <button class="chrome-btn" id="next-btn" type="button">Next</button>
+        <button class="chrome-btn" id="notes-btn" type="button">Notes (S)</button>
+        <button class="chrome-btn" id="grid-btn" type="button">Grid (G)</button>
+        <button class="chrome-btn" id="fs-btn" type="button">Fullscreen (F)</button>
+      </div>
+    </footer>
+    <div class="progress-bar" id="progress-bar"></div>
+
+    <script>
+      const slides = Array.from(document.querySelectorAll(".slide"));
+      const counterEl = document.getElementById("slide-counter");
+      const progressEl = document.getElementById("progress-bar");
+      const chromeEl = document.getElementById("chrome");
+      const notesDrawer = document.getElementById("notes-drawer");
+      const notesTitle = document.getElementById("notes-title");
+      const notesBody = document.getElementById("notes-body");
+      const overview = document.getElementById("overview");
+      const overviewGrid = document.getElementById("overview-grid");
+
+      let current = 0;
+
+      function renderOverview() {
+        overviewGrid.innerHTML = "";
+        slides.forEach((slide, idx) => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = `overview-card${idx === current ? " current" : ""}`;
+          btn.innerHTML = `<div class="overview-num">Slide ${idx + 1}</div><div class="overview-title">${slide.dataset.title || ""}</div>`;
+          btn.addEventListener("click", () => {
+            goTo(idx);
+            overview.classList.remove("open");
+          });
+          overviewGrid.appendChild(btn);
+        });
+      }
+
+      function goTo(index) {
+        current = Math.max(0, Math.min(slides.length - 1, index));
+        slides.forEach((s, i) => s.classList.toggle("active", i === current));
+        const active = slides[current];
+        const title = active.dataset.title || "";
+        counterEl.textContent = `${current + 1} / ${slides.length} · ${title}`;
+        progressEl.style.width = `${((current + 1) / slides.length) * 100}%`;
+        chromeEl.classList.toggle("dark", active.classList.contains("stage-turn"));
+        notesTitle.textContent = `Slide ${current + 1} Notes — ${title}`;
+        notesBody.textContent = active.dataset.notes || "";
+        window.location.hash = `slide-${current + 1}`;
+        renderOverview();
+      }
+
+      document.getElementById("prev-btn").addEventListener("click", () => goTo(current - 1));
+      document.getElementById("next-btn").addEventListener("click", () => goTo(current + 1));
+      document.getElementById("notes-btn").addEventListener("click", () => {
+        notesDrawer.classList.toggle("open");
+      });
+      document.getElementById("grid-btn").addEventListener("click", () => {
+        overview.classList.toggle("open");
+      });
+      document.getElementById("fs-btn").addEventListener("click", () => {
+        if (!document.fullscreenElement) {
+          document.documentElement.requestFullscreen?.();
+        } else {
+          document.exitFullscreen?.();
+        }
+      });
+
+      window.addEventListener("keydown", (e) => {
+        if (e.target.tagName === "BUTTON" && e.key === " ") return;
+        if (e.key === "ArrowRight" || e.key === "ArrowDown" || e.key === " ") {
+          e.preventDefault();
+          goTo(current + 1);
+        } else if (e.key === "ArrowLeft" || e.key === "ArrowUp") {
+          e.preventDefault();
+          goTo(current - 1);
+        } else if (e.key.toLowerCase() === "s") {
+          notesDrawer.classList.toggle("open");
+        } else if (e.key.toLowerCase() === "g") {
+          overview.classList.toggle("open");
+        } else if (e.key === "Escape") {
+          overview.classList.remove("open");
+          notesDrawer.classList.remove("open");
+        } else if (e.key.toLowerCase() === "f") {
+          if (!document.fullscreenElement) {
+            document.documentElement.requestFullscreen?.();
+          } else {
+            document.exitFullscreen?.();
+          }
+        }
+      });
+
+      // Slide 9 Interactive Compaction Widget
+      const simBar = document.getElementById("sim-bar");
+      const simStatus = document.getElementById("sim-status");
+      const simNote = document.getElementById("sim-note");
+
+      document.getElementById("btn-compact").addEventListener("click", () => {
+        simBar.classList.add("compacted");
+        simStatus.textContent =
+          "Desk cleared: 2,290 / 16,384 tokens (14% — 83% of stale tool dumps masked!)";
+        simNote.textContent =
+          "Cleared 4 bulky tool outputs in <5ms with ZERO AI calls. All decisions kept intact.";
+      });
+
+      document.getElementById("btn-restore").addEventListener("click", () => {
+        simBar.classList.remove("compacted");
+        simStatus.textContent =
+          "Desk clutter: 13,600 / 16,384 tokens (83% — restored pre-compaction snapshot!)";
+        simNote.textContent =
+          "Instant 1-slot undo — if the model ever misses an old detail, /restore brings it right back.";
+      });
+
+      const initialMatch = window.location.hash.match(/slide-(\d+)/);
+      goTo(initialMatch ? Number(initialMatch[1]) - 1 : 0);
+    </script>
+  </body>
+</html>
