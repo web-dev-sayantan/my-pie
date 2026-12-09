@@ -4,7 +4,9 @@ import { EventEmitter } from "node:events";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { PassThrough } from "node:stream";
+import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { stripVTControlCharacters } from "node:util";
 import { z } from "zod";
@@ -25,8 +27,8 @@ import {
   parseModelCatalog,
   resolveStartupSelection,
 } from "./model-catalog.js";
-import { buildAnthropicRequest } from "./providers/anthropic.js";
-import { buildOpenAIRequest } from "./providers/openai-compatible.js";
+import { buildAnthropicRequest, createAnthropicProvider } from "./providers/anthropic.js";
+import { buildOpenAIRequest, createOpenAICompatibleProvider } from "./providers/openai-compatible.js";
 import { isProviderId, openRouterUsesExplicitCache } from "./providers/registry.js";
 import { SessionManager } from "./session.js";
 import {
@@ -168,8 +170,6 @@ async function verifyToolCallAndErrorRecovery() {
     .map((e) => e.text)
     .join("");
   assert.equal(streamed, "Let me check the workspace.Done!");
-
-  console.log("PASS: multi-turn tool execution + error recovery");
 }
 
 async function verifyMaxIterationsCap() {
@@ -204,7 +204,6 @@ async function verifyMaxIterationsCap() {
 
   assert.equal(requests.length, 2);
   assert.equal(events.at(-1)?.type, "max_iterations");
-  console.log("PASS: maxIterations guardrail");
 }
 
 async function verifyMidConversationProviderSwitch() {
@@ -256,7 +255,6 @@ async function verifyMidConversationProviderSwitch() {
 
   assert.equal(mockB.requests[0]?.messages.length, 3);
   assert.equal(messages.length, 4);
-  console.log("PASS: mid-conversation provider switching");
 }
 
 function verifyAnthropicPromptCaching() {
@@ -325,8 +323,6 @@ function verifyAnthropicPromptCaching() {
     promptCaching: false,
   });
   assert.equal(JSON.stringify(uncachedReq).includes("cache_control"), false);
-
-  console.log("PASS: Anthropic 3-breakpoint ephemeral prompt caching");
 }
 
 function verifyOpenAICompatibleAndOpenRouterCaching() {
@@ -396,8 +392,236 @@ function verifyOpenAICompatibleAndOpenRouterCaching() {
   assert.equal(JSON.stringify(openAIReq).includes("cache_control"), false);
   assert.equal(openAIReq.messages.at(-1)?.role, "tool");
   assert.equal(typeof openAIReq.messages.at(-1)?.content, "string");
+}
 
-  console.log("PASS: OpenAI-compatible & OpenRouter prompt caching translation");
+const streamRequest: ModelTurnRequest = {
+  model: "fixture-model",
+  system: "You can read workspace files.",
+  messages: [{ role: "user", content: "Read package.json." }],
+  tools: createCoreTools().filter((tool) => tool.name === "read_file"),
+  maxTokens: 128,
+  promptCaching: true,
+};
+
+const anthropicTextFrames = [
+  {
+    type: "message_start",
+    message: {
+      id: "msg_fixture",
+      type: "message",
+      role: "assistant",
+      model: streamRequest.model,
+      content: [],
+      stop_reason: null,
+      stop_sequence: null,
+      usage: {
+        input_tokens: 12,
+        output_tokens: 1,
+        cache_read_input_tokens: 30,
+        cache_creation_input_tokens: 8,
+      },
+    },
+  },
+  { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+  { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Reading " } },
+];
+
+const openAITextChunk = {
+  choices: [{ index: 0, delta: { role: "assistant", content: "Reading " }, finish_reason: null }],
+};
+
+const anthropicNextTextFrame = {
+  type: "content_block_delta",
+  index: 0,
+  delta: { type: "text_delta", text: "the file." },
+};
+
+function anthropicFrame(event: { type: string } & Record<string, unknown>): string {
+  return `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`;
+}
+
+function openAIFrame(chunk: Record<string, unknown>): string {
+  const message = {
+    id: "chatcmpl_fixture",
+    object: "chat.completion.chunk",
+    created: 1,
+    model: streamRequest.model,
+    ...chunk,
+  };
+  return `data: ${JSON.stringify(message)}\n\n`;
+}
+
+const streamHeaders = { "content-type": "text/event-stream" };
+const fixtureKey = "fixture-key";
+
+function createAnthropicFixtureProvider() {
+  return createAnthropicProvider({
+    apiKey: fixtureKey,
+    baseURL: "https://anthropic.fixture.invalid",
+  });
+}
+
+function createOpenAIFixtureProvider() {
+  return createOpenAICompatibleProvider({
+    id: "openai-compatible-fixture",
+    apiKey: fixtureKey,
+    baseURL: "https://openai.fixture.invalid/v1",
+  });
+}
+
+async function verifyAnthropicStream(t: TestContext) {
+  const frames = [
+    ...anthropicTextFrames,
+    anthropicNextTextFrame,
+    { type: "content_block_stop", index: 0 },
+    {
+      type: "content_block_start",
+      index: 1,
+      content_block: { type: "tool_use", id: "toolu_read", name: "read_file", input: {} },
+    },
+    { type: "content_block_delta", index: 1, delta: { type: "input_json_delta", partial_json: '{"pa' } },
+    { type: "content_block_delta", index: 1, delta: { type: "input_json_delta", partial_json: 'th":"package.json"}' } },
+    { type: "content_block_stop", index: 1 },
+    {
+      type: "message_delta",
+      delta: { stop_reason: "tool_use", stop_sequence: null },
+      usage: { output_tokens: 7 },
+    },
+    { type: "message_stop" },
+  ].map(anthropicFrame);
+  t.mock.method(globalThis, "fetch", async () => new Response(frames.join(""), { headers: streamHeaders }));
+
+  const events: ProviderStreamEvent[] = [];
+  for await (const event of createAnthropicFixtureProvider().streamTurn(streamRequest)) {
+    events.push(event);
+  }
+
+  assert.deepEqual(events, [
+    { type: "text_delta", text: "Reading " },
+    { type: "text_delta", text: "the file." },
+    {
+      type: "response_complete",
+      assistantMessage: {
+        role: "assistant",
+        text: "Reading the file.",
+        toolCalls: [{ id: "toolu_read", name: "read_file", input: { path: "package.json" } }],
+      },
+      stopReason: "tool_use",
+      usage: {
+        inputTokens: 12,
+        promptTokens: 50,
+        outputTokens: 7,
+        cacheReadTokens: 30,
+        cacheWriteTokens: 8,
+      },
+    },
+  ]);
+}
+
+async function verifyOpenAICompatibleStream(t: TestContext) {
+  const frames = [
+    openAITextChunk,
+    {
+      choices: [{
+        index: 0,
+        delta: {
+          content: "the files.",
+          tool_calls: [{ index: 1, id: "call_second", type: "function", function: { name: "read_", arguments: '{"pa' } }],
+        },
+        finish_reason: null,
+      }],
+    },
+    {
+      choices: [{
+        index: 0,
+        delta: {
+          tool_calls: [
+            { index: 0, id: "call_first", type: "function", function: { name: "read_file", arguments: '{"path":"package.json"}' } },
+            { index: 1, function: { name: "file", arguments: 'th":"tsconfig.json"}' } },
+          ],
+        },
+        finish_reason: null,
+      }],
+    },
+    { choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] },
+    {
+      choices: [],
+      usage: {
+        prompt_tokens: 50,
+        completion_tokens: 9,
+        total_tokens: 59,
+        prompt_tokens_details: { cached_tokens: 30, cache_write_tokens: 8 },
+      },
+    },
+  ].map(openAIFrame);
+  const body = frames.join("") + "data: [DONE]\n\n";
+  t.mock.method(globalThis, "fetch", async () => new Response(body, { headers: streamHeaders }));
+
+  const events: ProviderStreamEvent[] = [];
+  for await (const event of createOpenAIFixtureProvider().streamTurn(streamRequest)) {
+    events.push(event);
+  }
+
+  assert.deepEqual(events, [
+    { type: "text_delta", text: "Reading " },
+    { type: "text_delta", text: "the files." },
+    {
+      type: "response_complete",
+      assistantMessage: {
+        role: "assistant",
+        text: "Reading the files.",
+        toolCalls: [
+          { id: "call_first", name: "read_file", input: { path: "package.json" } },
+          { id: "call_second", name: "read_file", input: { path: "tsconfig.json" } },
+        ],
+      },
+      stopReason: "tool_use",
+      usage: {
+        inputTokens: 50,
+        promptTokens: 50,
+        outputTokens: 9,
+        cacheReadTokens: 30,
+        cacheWriteTokens: 8,
+      },
+    },
+  ]);
+}
+
+async function verifyProviderStreamAbort(
+  t: TestContext,
+  createProvider: () => LLMProvider,
+  firstFrames: string,
+) {
+  let transportSignal: AbortSignal | null | undefined;
+  const fetchFixture: typeof fetch = async (_input, init) => {
+    const signal = init?.signal;
+    assert.ok(signal, "SDK must supply a transport abort signal");
+    transportSignal = signal;
+    const body = new ReadableStream<Uint8Array>({
+      start(stream) {
+        stream.enqueue(new TextEncoder().encode(firstFrames));
+        // Leave the response open until the SDK cancels the underlying request.
+        signal.addEventListener("abort", () => stream.error(signal.reason), { once: true });
+      },
+    });
+    return new Response(body, { headers: streamHeaders });
+  };
+  t.mock.method(globalThis, "fetch", fetchFixture);
+
+  const controller = new AbortController();
+  const stream = createProvider().streamTurn({ ...streamRequest, signal: controller.signal });
+  try {
+    assert.deepEqual(await stream.next(), {
+      done: false,
+      value: { type: "text_delta", text: "Reading " },
+    });
+    assert.equal(transportSignal?.aborted, false);
+    controller.abort();
+    assert.equal(transportSignal?.aborted, true, "Cancellation must reach the active response");
+    await assert.rejects(stream.next(), /abort/i);
+  } finally {
+    await stream.return();
+  }
 }
 
 async function verifyHybridDeferredToolsPreserveCache() {
@@ -510,8 +734,6 @@ async function verifyHybridDeferredToolsPreserveCache() {
     assert.equal(callResults.results[0]?.isError, false);
     assert.equal(callResults.results[1]?.isError, true);
   }
-
-  console.log("PASS: hybrid eager/deferred tool loading preserves prompt cache prefix");
 }
 
 async function verifyCoreFileTools() {
@@ -565,8 +787,6 @@ async function verifyCoreFileTools() {
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
-
-  console.log("PASS: core coding tools (write_file, edit_file, read_file, grep, path sandbox)");
 }
 
 function verifyChalkRenderer() {
@@ -663,8 +883,6 @@ function verifyChalkRenderer() {
   assert.ok(stdoutText.includes("partial stream\n"), "Mid-stream text must be flushed on error");
   assert.ok(stderrText.includes("Connection refused"));
   assert.ok(renderer.promptLabel().includes("you"));
-
-  console.log("PASS: chalk renderer output, ANSI stripping & stream flushing");
 }
 
 function verifyTerminalMarkdown() {
@@ -721,8 +939,6 @@ function verifyTerminalMarkdown() {
   pipe.renderEvent({ type: "text_delta", text: "down**\n" });
   pipe.renderTurnSeparator();
   assert.ok(redirected.join("").includes("## Raw **Markdown**\n"));
-
-  console.log("PASS: terminal Markdown streaming, tool and cancellation boundaries, raw pipe output");
 }
 
 async function verifyAbortAndAtomicRollback() {
@@ -811,7 +1027,6 @@ async function verifyAbortAndAtomicRollback() {
 
   assert.equal(messages.length, 2);
   assert.equal(messages.at(-1)?.role, "assistant");
-  console.log("PASS: turn timeout / AbortSignal + atomic multi-iteration rollback");
 }
 
 async function verifyContextTrackingAndCompaction() {
@@ -1142,10 +1357,6 @@ async function verifyContextTrackingAndCompaction() {
   if (!malformedFlag.ok) {
     assert.ok(malformedFlag.error.includes('Unknown flag "--summarizefoo"'));
   }
-
-  console.log(
-    "PASS: context window tracking + brave 2-stage compaction + /restore + rollback + /compact args",
-  );
 }
 
 async function verifyToolContextAndSignalAbort() {
@@ -1289,8 +1500,6 @@ async function verifyToolContextAndSignalAbort() {
     await fs.rm(dirA, { recursive: true, force: true });
     await fs.rm(dirB, { recursive: true, force: true });
   }
-
-  console.log("PASS: ToolContext propagation (dynamic cwd, deferred tools, abort re-throw)");
 }
 
 async function verifyHybridSqliteStoreAndRestartSurvival() {
@@ -1484,8 +1693,107 @@ async function verifyHybridSqliteStoreAndRestartSurvival() {
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
+}
 
-  console.log("PASS: hybrid SQLite store, restart survival, /restore persistence & afterSeq replay");
+async function verifySqliteCheckpointRollback() {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "my-pie-checkpoint-"));
+  const dbPath = path.join(tmpDir, "sessions.db");
+  const sessionId = "ses_checkpoint_rollback";
+  const turnId = "turn_checkpoint_rollback";
+
+  try {
+    let checkpointBefore: ReturnType<SqliteSessionStore["getSession"]>;
+    let eventsBefore: ReturnType<SqliteSessionStore["getEvents"]>;
+    const store = new SqliteSessionStore(dbPath);
+    const contextTracker = new ContextTracker(8192).snapshotState();
+    const patch = {
+      title: "Completed turn",
+      status: "idle",
+      state: {
+        messages: [
+          { role: "user", content: "First prompt" },
+          { role: "assistant", text: "First answer", toolCalls: [] },
+        ],
+        contextTracker,
+      },
+    } satisfies Parameters<SqliteSessionStore["commitCheckpoint"]>[1];
+    const completion = { type: "turn_completed", turnId } as const;
+    try {
+      store.createSession({
+        id: sessionId,
+        title: "New session",
+        cwd: tmpDir,
+        providerId: "mock",
+        model: "mock-1",
+        promptCaching: true,
+        contextWindowOverride: null,
+        state: { messages: [], contextTracker },
+      });
+      store.beginRun(sessionId, {
+        turnId,
+        event: { type: "user_message", turnId, content: "First prompt" },
+      });
+      checkpointBefore = store.getSession(sessionId);
+      assert.ok(checkpointBefore);
+      eventsBefore = store.getEvents(sessionId);
+
+      const fault = new DatabaseSync(dbPath);
+      try {
+        // Fail whichever write runs second, once the first is visible in SQLite.
+        fault.exec(`
+          CREATE TRIGGER reject_completed_checkpoint
+          BEFORE UPDATE OF state_json ON sessions
+          WHEN NEW.status = 'idle'
+            AND EXISTS (
+              SELECT 1 FROM session_events
+              WHERE session_id = NEW.id AND seq = NEW.last_seq AND type = 'turn_completed'
+            )
+          BEGIN
+            SELECT RAISE(ABORT, 'Injected second checkpoint write failure');
+          END;
+
+          CREATE TRIGGER reject_checkpoint_event
+          BEFORE INSERT ON session_events
+          WHEN NEW.type = 'turn_completed'
+            AND EXISTS (
+              SELECT 1 FROM sessions
+              WHERE id = NEW.session_id AND last_seq = NEW.seq AND status = 'idle'
+            )
+          BEGIN
+            SELECT RAISE(ABORT, 'Injected second checkpoint write failure');
+          END;
+        `);
+        assert.throws(
+          () => store.commitCheckpoint(sessionId, patch, completion),
+          /Injected second checkpoint write failure/,
+        );
+        fault.exec(`
+          DROP TRIGGER reject_completed_checkpoint;
+          DROP TRIGGER reject_checkpoint_event;
+        `);
+      } finally {
+        fault.close();
+      }
+    } finally {
+      store.close();
+    }
+
+    const reopened = new SqliteSessionStore(dbPath);
+    try {
+      assert.deepEqual(reopened.getSession(sessionId), checkpointBefore);
+      assert.deepEqual(reopened.getEvents(sessionId), eventsBefore);
+
+      const committed = reopened.commitCheckpoint(sessionId, patch, completion);
+      assert.equal(committed.record.status, "idle");
+      assert.equal(committed.record.lastSeq, checkpointBefore.record.lastSeq + 1);
+      assert.deepEqual(reopened.getSession(sessionId)?.state, patch.state);
+      assert.deepEqual(reopened.getEvents(sessionId), [...eventsBefore, committed.event]);
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
 }
 
 async function verifyParallelSessionsAndCrashRecovery() {
@@ -1645,8 +1953,6 @@ async function verifyParallelSessionsAndCrashRecovery() {
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
-
-  console.log("PASS: parallel sessions, single-flight lock, cancel rollback & crash recovery");
 }
 
 async function verifySessionHardeningRegressions() {
@@ -2050,8 +2356,6 @@ async function verifySessionHardeningRegressions() {
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
-
-  console.log("PASS: session hardening regressions (multi-CLI lock, atomic commits, rollback, shutdown)");
 }
 
 // Minimal valid 1x1 PNG (67 bytes)
@@ -2243,10 +2547,6 @@ async function verifyFiveToolCoreSurfaceAndSymlinkContainment() {
   } finally {
     await fs.rm(outerDir, { recursive: true, force: true });
   }
-
-  console.log(
-    "PASS: 5-tool core surface, read_file line slicing, symlink containment & pre-write abort",
-  );
 }
 
 async function verifyMultimodalReadFileProvidersCompactionAndPersistence() {
@@ -2596,10 +2896,6 @@ async function verifyMultimodalReadFileProvidersCompactionAndPersistence() {
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
-
-  console.log(
-    "PASS: multimodal read_file (magic bytes, Anthropic/OpenAI wire, vision compaction, SQLite hygiene)",
-  );
 }
 
 async function verifyBashToolLifecycleAndAdversarialCases() {
@@ -2943,10 +3239,6 @@ async function verifyBashToolLifecycleAndAdversarialCases() {
     }
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
-
-  console.log(
-    "PASS: bash tool lifecycle & adversarial cases (process-group kill, SIGKILL escalation, timeout recovery, spill, close())",
-  );
 }
 
 async function verifyModelCatalogAndSeedConfig() {
@@ -3063,8 +3355,6 @@ async function verifyModelCatalogAndSeedConfig() {
     () => loadModelCatalog({ configPath: "/nonexistent/path/models.json" }),
     /Failed to read model config/,
   );
-
-  console.log("PASS: model catalog schema validation, availability & seed models.json");
 }
 
 async function verifyCatalogEnforcementAndConcurrencyGuards() {
@@ -3507,10 +3797,6 @@ async function verifyCatalogEnforcementAndConcurrencyGuards() {
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
-
-  console.log(
-    "PASS: catalog enforcement, legacy resume & store concurrency guards (SQLite + InMemory)",
-  );
 }
 
 async function verifyInteractivePickerAndRenderer() {
@@ -4103,8 +4389,6 @@ async function verifyInteractivePickerAndRenderer() {
   assert.ok(filteredText.includes('matching "model-3"'));
   assert.ok(filteredText.includes("vendor/model-39"));
   assert.equal(filteredText.includes("vendor/model-00"), false);
-
-  console.log("PASS: interactive picker state machine, TerminalController TTY handoff & renderer updates");
 }
 
 async function verifySessionEventOrderingDeleteAndShutdownBehavior() {
@@ -4748,8 +5032,6 @@ async function verifySessionEventOrderingDeleteAndShutdownBehavior() {
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
-
-  console.log("PASS: ordered event delivery, atomic store delete guard & shutdown ownership");
 }
 
 function verifyCliHelp() {
@@ -4760,29 +5042,43 @@ function verifyCliHelp() {
   });
   assert.match(help, /^Usage: my-pie \[options\]/m);
   assert.match(help, /--config <path>.*bundled models\.json/);
-  console.log("PASS: installed CLI name and catalog path in help");
 }
 
-verifyCliHelp();
-await verifyToolCallAndErrorRecovery();
-await verifyMaxIterationsCap();
-await verifyMidConversationProviderSwitch();
-verifyAnthropicPromptCaching();
-verifyOpenAICompatibleAndOpenRouterCaching();
-await verifyHybridDeferredToolsPreserveCache();
-await verifyCoreFileTools();
-verifyChalkRenderer();
-verifyTerminalMarkdown();
-await verifyAbortAndAtomicRollback();
-await verifyContextTrackingAndCompaction();
-await verifyToolContextAndSignalAbort();
-await verifyHybridSqliteStoreAndRestartSurvival();
-await verifyParallelSessionsAndCrashRecovery();
-await verifySessionHardeningRegressions();
-await verifyFiveToolCoreSurfaceAndSymlinkContainment();
-await verifyMultimodalReadFileProvidersCompactionAndPersistence();
-await verifyBashToolLifecycleAndAdversarialCases();
-await verifyModelCatalogAndSeedConfig();
-await verifyCatalogEnforcementAndConcurrencyGuards();
-await verifyInteractivePickerAndRenderer();
-await verifySessionEventOrderingDeleteAndShutdownBehavior();
+const verificationOptions = { timeout: 30_000 };
+
+test("CLI help documents the command and model catalog path", verificationOptions, verifyCliHelp);
+test("Agent loop recovers from tool errors across iterations", verificationOptions, verifyToolCallAndErrorRecovery);
+test("Agent loop stops at the iteration limit", verificationOptions, verifyMaxIterationsCap);
+test("Agent loop preserves history across provider switches", verificationOptions, verifyMidConversationProviderSwitch);
+test("Anthropic requests set three prompt cache breakpoints", verificationOptions, verifyAnthropicPromptCaching);
+test("OpenAI-compatible requests set provider-specific cache options", verificationOptions, verifyOpenAICompatibleAndOpenRouterCaching);
+test("Anthropic streams text, tool arguments, and cache usage", verificationOptions, verifyAnthropicStream);
+test("OpenAI-compatible streams reassemble tool calls and report final usage", verificationOptions, verifyOpenAICompatibleStream);
+test("Anthropic rejects cancellation after streaming begins", verificationOptions, (t) =>
+  verifyProviderStreamAbort(
+    t,
+    createAnthropicFixtureProvider,
+    [...anthropicTextFrames, anthropicNextTextFrame].map(anthropicFrame).join(""),
+  ),
+);
+test("OpenAI-compatible rejects cancellation after streaming begins", verificationOptions, (t) =>
+  verifyProviderStreamAbort(t, createOpenAIFixtureProvider, openAIFrame(openAITextChunk)),
+);
+test("Deferred tools preserve the prompt cache prefix", verificationOptions, verifyHybridDeferredToolsPreserveCache);
+test("Core tools read, write, edit, and search workspace files", verificationOptions, verifyCoreFileTools);
+test("Chalk renderer formats and flushes streamed output", verificationOptions, verifyChalkRenderer);
+test("Terminal streams Markdown and preserves raw piped output", verificationOptions, verifyTerminalMarkdown);
+test("Agent loop rolls back an aborted multi-iteration turn", verificationOptions, verifyAbortAndAtomicRollback);
+test("Context tracking, compaction, and restore preserve conversation state", verificationOptions, verifyContextTrackingAndCompaction);
+test("Tools use the session working directory and propagate aborts", verificationOptions, verifyToolContextAndSignalAbort);
+test("SQLite preserves sessions and event replay across restarts", verificationOptions, verifyHybridSqliteStoreAndRestartSurvival);
+test("SQLite rolls back the event when a checkpoint write fails", verificationOptions, verifySqliteCheckpointRollback);
+test("Parallel sessions isolate turns and recover interrupted runs", verificationOptions, verifyParallelSessionsAndCrashRecovery);
+test("Session ownership protects concurrent turns, rollback, and shutdown", verificationOptions, verifySessionHardeningRegressions);
+test("Core tools enforce symlink containment and handle file boundaries", verificationOptions, verifyFiveToolCoreSurfaceAndSymlinkContainment);
+test("Image tool results survive provider translation, compaction, and persistence", verificationOptions, verifyMultimodalReadFileProvidersCompactionAndPersistence);
+test("Bash handles process-group cancellation, timeouts, and output spill", verificationOptions, verifyBashToolLifecycleAndAdversarialCases);
+test("Model catalog validates configuration and provider availability", verificationOptions, verifyModelCatalogAndSeedConfig);
+test("Catalog enforcement and store concurrency guards handle stale sessions", verificationOptions, verifyCatalogEnforcementAndConcurrencyGuards);
+test("Interactive picker handles key input, signals, and terminal restoration", verificationOptions, verifyInteractivePickerAndRenderer);
+test("Session events stay ordered during replay, deletion, and shutdown", verificationOptions, verifySessionEventOrderingDeleteAndShutdownBehavior);
