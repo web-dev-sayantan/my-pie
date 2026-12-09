@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { EventEmitter } from "node:events";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { PassThrough } from "node:stream";
+import { fileURLToPath } from "node:url";
 import { stripVTControlCharacters } from "node:util";
 import { z } from "zod";
 import {
@@ -15,9 +19,15 @@ import {
   resolveContextWindow,
 } from "./context.js";
 import { runAgentLoop } from "./loop.js";
+import {
+  getProviderAvailability,
+  loadModelCatalog,
+  parseModelCatalog,
+  resolveStartupSelection,
+} from "./model-catalog.js";
 import { buildAnthropicRequest } from "./providers/anthropic.js";
 import { buildOpenAIRequest } from "./providers/openai-compatible.js";
-import { openRouterUsesExplicitCache } from "./providers/registry.js";
+import { isProviderId, openRouterUsesExplicitCache } from "./providers/registry.js";
 import { SessionManager } from "./session.js";
 import {
   InMemorySessionStore,
@@ -41,6 +51,17 @@ import {
   type ToolContentBlock,
 } from "./types.js";
 import { createChalkRenderer } from "./ui/chalk-renderer.js";
+import {
+  countPhysicalRows,
+  createPickerState,
+  pickModelForProvider,
+  pickProviderAndModel,
+  reducePickerKey,
+  renderPickerLines,
+  runSelectPicker,
+  type PickerInputStream,
+} from "./ui/picker.js";
+import { TerminalController } from "./ui/terminal.js";
 
 /**
  * Notice how tiny a fake provider is now that `loop.ts` depends only on `LLMProvider`!
@@ -2926,6 +2947,873 @@ async function verifyBashToolLifecycleAndAdversarialCases() {
   );
 }
 
+async function verifyModelCatalogAndSeedConfig() {
+  // 1. Seed repo models.json loads cleanly and defines the exact curated surface
+  const seed = loadModelCatalog();
+  assert.deepEqual(seed.default, {
+    provider: "omlx",
+    model: "Qwen3.6-35B-A3B-4bit",
+  });
+  const providerIds = seed.providers.filter((p) => p.enabled).map((p) => p.id);
+  assert.deepEqual(providerIds, ["anthropic", "openrouter", "omlx"]);
+
+  const byId = new Map(seed.providers.map((p) => [p.id, p.models.map((m) => m.id)]));
+  assert.deepEqual(byId.get("anthropic"), ["claude-haiku-5-5", "claude-sonnet-5-5"]);
+  assert.deepEqual(byId.get("openrouter"), [
+    "deepseek/deepseek-v4.1-flash-1017",
+    "z-ai/glm-5.3-flash",
+  ]);
+  assert.deepEqual(byId.get("omlx"), ["Qwen3.6-35B-A3B-4bit", "Qwen3.8-27B-4bit"]);
+
+  // 2. Availability reflects env keys (local omlx always available; cloud providers need env keys)
+  const availNoKeys = getProviderAvailability(seed, {});
+  assert.equal(availNoKeys.find((p) => p.id === "omlx")?.available, true);
+  assert.equal(availNoKeys.find((p) => p.id === "anthropic")?.available, false);
+  assert.match(
+    availNoKeys.find((p) => p.id === "anthropic")?.unavailableReason ?? "",
+    /ANTHROPIC_API_KEY/,
+  );
+  assert.equal(availNoKeys.find((p) => p.id === "openrouter")?.available, false);
+
+  const availWithOR = getProviderAvailability(seed, {
+    OPENROUTER_API_KEY: "test-or-key",
+  });
+  assert.equal(availWithOR.find((p) => p.id === "openrouter")?.available, true);
+
+  // 3. Startup resolution uses config.default and strictly rejects disallowed env overrides
+  const startupDefault = resolveStartupSelection(seed, {});
+  assert.equal(startupDefault.providerId, "omlx");
+  assert.equal(startupDefault.model, "Qwen3.6-35B-A3B-4bit");
+
+  const startupEnv = resolveStartupSelection(seed, {
+    PROVIDER: "openrouter",
+    MODEL: "z-ai/glm-5.3-flash",
+    OPENROUTER_API_KEY: "test-or-key",
+  });
+  assert.equal(startupEnv.providerId, "openrouter");
+  assert.equal(startupEnv.model, "z-ai/glm-5.3-flash");
+
+  assert.throws(
+    () =>
+      resolveStartupSelection(seed, {
+        PROVIDER: "openai",
+        OPENAI_API_KEY: "test-key",
+      }),
+    /not allowed by model config/,
+  );
+  assert.throws(
+    () =>
+      resolveStartupSelection(seed, {
+        PROVIDER: "omlx",
+        MODEL: "zeta-2.1-mlx-4bit",
+      }),
+    /not allowed for provider "omlx"/,
+  );
+
+  // 4. Strict schema validation rejects invalid configs
+  assert.throws(
+    () =>
+      parseModelCatalog({
+        providers: { unknown_vendor: { models: ["m1"] } },
+      }),
+    /unknown provider "unknown_vendor"/,
+  );
+  // Prototype keys (constructor, toString, etc.) must never pass as registered providers
+  assert.equal(isProviderId("constructor"), false);
+  assert.equal(isProviderId("toString"), false);
+  assert.throws(
+    () =>
+      parseModelCatalog({
+        providers: { constructor: { models: ["m1"] } },
+      }),
+    /unknown provider "constructor"/,
+  );
+  assert.throws(
+    () =>
+      parseModelCatalog({
+        providers: { omlx: { models: ["qwen", "qwen"] } },
+      }),
+    /duplicate model "qwen"/,
+  );
+  assert.throws(
+    () =>
+      parseModelCatalog({
+        providers: { omlx: { models: ["   "] } },
+      }),
+    /empty model id/,
+  );
+  assert.throws(
+    () =>
+      parseModelCatalog({
+        providers: { omlx: { enabled: true, models: [] } },
+      }),
+    /must define at least one model/,
+  );
+  assert.throws(
+    () =>
+      parseModelCatalog({
+        default: { provider: "omlx", model: "unlisted-model" },
+        providers: { omlx: { models: ["Qwen3.6-35B-A3B-4bit"] } },
+      }),
+    /default\.model "unlisted-model" is not allowed/,
+  );
+  assert.throws(
+    () => loadModelCatalog({ configPath: "/nonexistent/path/models.json" }),
+    /Failed to read model config/,
+  );
+
+  console.log("PASS: model catalog schema validation, availability & seed models.json");
+}
+
+async function verifyCatalogEnforcementAndConcurrencyGuards() {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "my-pie-catalog-"));
+  const dbPath = path.join(tmpDir, "sessions.db");
+
+  const catalog = parseModelCatalog({
+    default: { provider: "omlx", model: "Qwen3.6-35B-A3B-4bit" },
+    providers: {
+      omlx: {
+        enabled: true,
+        models: [
+          { id: "Qwen3.6-35B-A3B-4bit", label: "Qwen 3.6", contextWindow: 32768 },
+          { id: "Qwen3.8-27B-4bit", label: "Qwen 3.8", contextWindow: 65536 },
+        ],
+      },
+      openrouter: {
+        enabled: true,
+        models: [
+          { id: "deepseek/deepseek-v4.1-flash-1017", contextWindow: 128000 },
+          { id: "z-ai/glm-5.3-flash", contextWindow: 128000 },
+        ],
+      },
+    },
+  });
+
+  let releaseSlow!: () => void;
+  let slowGate = new Promise<void>((r) => {
+    releaseSlow = r;
+  });
+  const makeMock = (id: string, gate?: () => Promise<void>): LLMProvider => ({
+    id,
+    async *streamTurn(req) {
+      if (gate) await gate();
+      req.signal?.throwIfAborted();
+      yield {
+        type: "response_complete",
+        assistantMessage: {
+          role: "assistant",
+          text: `${id}:${req.model}`,
+          toolCalls: [],
+        },
+        stopReason: "end_turn",
+        usage: ZERO_USAGE,
+      };
+    },
+  });
+
+  const omlxSlow = makeMock("omlx", () => slowGate);
+  const omlxFast = makeMock("omlx");
+  const openrouterFast = makeMock("openrouter");
+  const openaiMock = makeMock("openai");
+
+  try {
+    // 1. Strict catalog enforcement on createSession, setModel, setProvider + contextWindow wiring
+    const storeA = new SqliteSessionStore(dbPath);
+    const mgrA = new SessionManager({
+      store: storeA,
+      modelCatalog: catalog,
+      resolveProvider: (id) => (id === "openrouter" ? openrouterFast : omlxFast),
+      createTools: () => ({ tools: [], deferredHint: "" }),
+    });
+
+    assert.throws(
+      () =>
+        mgrA.createSession({
+          provider: openaiMock,
+          model: "gpt-4.1",
+          cwd: tmpDir,
+        }),
+      /Provider "openai" is not allowed/,
+    );
+    assert.throws(
+      () =>
+        mgrA.createSession({
+          provider: omlxFast,
+          model: "unlisted-model",
+          cwd: tmpDir,
+        }),
+      /Model "unlisted-model" is not allowed/,
+    );
+
+    const sessionA = mgrA.createSession({
+      provider: omlxFast,
+      model: "Qwen3.6-35B-A3B-4bit",
+      cwd: tmpDir,
+    });
+    assert.equal(sessionA.contextLimit, 32768);
+
+    // Reject unlisted model in setModel without mutating state or seq
+    assert.throws(() => sessionA.setModel("not-allowed"), /not allowed/);
+    assert.equal(sessionA.getRecord().model, "Qwen3.6-35B-A3B-4bit");
+    assert.equal(sessionA.getRecord().lastSeq, 0);
+
+    // Allowed setModel updates model + catalog contextWindow
+    sessionA.setModel("Qwen3.8-27B-4bit");
+    assert.equal(sessionA.getRecord().model, "Qwen3.8-27B-4bit");
+    assert.equal(sessionA.contextLimit, 65536);
+    assert.equal(sessionA.getRecord().lastSeq, 1);
+
+    // Re-entrant subscriber on session_updated can safely chain another setModel
+    let reentrantDone = false;
+    const stopReentrant = sessionA.subscribe((e) => {
+      if (e.type === "session_updated" && !reentrantDone) {
+        reentrantDone = true;
+        sessionA.setModel("Qwen3.6-35B-A3B-4bit");
+      }
+    });
+    sessionA.setModel("Qwen3.8-27B-4bit");
+    stopReentrant();
+    assert.equal(reentrantDone, true);
+    assert.equal(sessionA.getRecord().model, "Qwen3.6-35B-A3B-4bit");
+
+    // setProvider trims model, rejects unlisted provider/model, and accepts allowed pair
+    assert.throws(() => sessionA.setProvider(omlxFast, "   "), /cannot be empty/);
+    assert.throws(
+      () => sessionA.setProvider(openaiMock, "gpt-4.1"),
+      /Provider "openai" is not allowed/,
+    );
+    assert.throws(
+      () => sessionA.setProvider(openrouterFast, "openai/gpt-4.1"),
+      /Model "openai\/gpt-4.1" is not allowed/,
+    );
+    sessionA.setProvider(openrouterFast, "  z-ai/glm-5.3-flash  ");
+    assert.equal(sessionA.getRecord().providerId, "openrouter");
+    assert.equal(sessionA.getRecord().model, "z-ai/glm-5.3-flash");
+    assert.equal(sessionA.contextLimit, 128000);
+
+    // Switch back to omlx for multi-terminal concurrency tests
+    sessionA.setProvider(omlxSlow, "Qwen3.6-35B-A3B-4bit");
+    const baseSeq = sessionA.getRecord().lastSeq;
+
+    // 2. Multi-terminal concurrency: live turn blocks competing setModel/setProvider,
+    //    and stale checkpoint blocks both mutations and turn startup
+    const storeB = new SqliteSessionStore(dbPath);
+    const mgrB = new SessionManager({
+      store: storeB,
+      modelCatalog: catalog,
+      resolveProvider: (id) => (id === "openrouter" ? openrouterFast : omlxFast),
+      createTools: () => ({ tools: [], deferredHint: "" }),
+    });
+    const sessionB = mgrB.getSession(sessionA.id);
+    assert.ok(sessionB);
+    assert.equal(sessionB.getRecord().lastSeq, baseSeq);
+
+    // Start live turn on Connection A
+    const activeTurnA = sessionA.sendMessage("live turn");
+    // Connection B must NOT mutate model, provider, or title while A is running
+    assert.throws(
+      () => sessionB.setModel("Qwen3.8-27B-4bit"),
+      /currently running/,
+    );
+    assert.equal(sessionB.getRecord().model, "Qwen3.6-35B-A3B-4bit");
+    assert.equal(sessionB.contextLimit, 32768);
+    assert.throws(
+      () => sessionB.setProvider(openrouterFast, "z-ai/glm-5.3-flash"),
+      /currently running/,
+    );
+    assert.equal(sessionB.getRecord().providerId, "omlx");
+    assert.throws(
+      () => sessionB.setTitle("Concurrent rename"),
+      /currently running/,
+    );
+    // Reloading a running cached session must also reject cleanly
+    assert.throws(
+      () => mgrA.getSession(sessionA.id, { reload: true }),
+      /Cannot reload running session/,
+    );
+
+    // Finish turn A -> DB advances last_seq past B's stale snapshot
+    releaseSlow();
+    const turnARes = await activeTurnA;
+    assert.equal(turnARes.ok, true);
+    assert.ok(sessionA.getRecord().lastSeq > baseSeq);
+
+    // Now B is stale: setTitle, setModel, and sendMessage must ALL reject with stale-checkpoint error
+    // (setTitle must NOT bypass expectedLastSeq and silently re-sync B's lastSeq)
+    const staleSeqB = sessionB.getRecord().lastSeq;
+    assert.throws(
+      () => sessionB.setTitle("Stale rename attempt"),
+      /changed in another process/,
+    );
+    assert.equal(sessionB.getRecord().lastSeq, staleSeqB);
+    assert.throws(
+      () => sessionB.setModel("Qwen3.8-27B-4bit"),
+      /changed in another process/,
+    );
+    assert.equal(sessionB.getRecord().model, "Qwen3.6-35B-A3B-4bit");
+    await assert.rejects(
+      () => sessionB.sendMessage("stale prompt"),
+      /changed in another process/,
+    );
+    assert.equal(sessionB.isRunning, false);
+
+    // Explicit reload refreshes idle cached session B from SQLite so it can continue cleanly
+    assert.equal(mgrB.getSession(sessionA.id), sessionB);
+    const reloadedB = mgrB.getSession(sessionA.id, { reload: true });
+    assert.ok(reloadedB && reloadedB !== sessionB);
+    assert.equal(reloadedB.getRecord().lastSeq, sessionA.getRecord().lastSeq);
+    assert.equal(reloadedB.getMessages().length, 2);
+    const reloadedTurn = await reloadedB.sendMessage("after reload");
+    assert.equal(reloadedTurn.ok, true);
+
+    // Verify InMemorySessionStore enforces the exact same requireIdle & expectedLastSeq guards
+    // including the stale setTitle-then-send regression
+    const memStore = new InMemorySessionStore();
+    const memMgr1 = new SessionManager({
+      store: memStore,
+      modelCatalog: catalog,
+      resolveProvider: () => omlxFast,
+      createTools: () => ({ tools: [], deferredHint: "" }),
+    });
+    const memMgr2 = new SessionManager({
+      store: memStore,
+      modelCatalog: catalog,
+      resolveProvider: () => omlxFast,
+      createTools: () => ({ tools: [], deferredHint: "" }),
+    });
+    const memSession1 = memMgr1.createSession({
+      provider: omlxFast,
+      model: "Qwen3.6-35B-A3B-4bit",
+      cwd: tmpDir,
+    });
+    const memSession2 = memMgr2.getSession(memSession1.id);
+    assert.ok(memSession2);
+
+    memSession1.setModel("Qwen3.8-27B-4bit");
+    assert.throws(
+      () => memSession2.setTitle("Stale in-memory rename"),
+      /changed in another process/,
+    );
+    await assert.rejects(
+      () => memSession2.sendMessage("stale send after blocked rename"),
+      /changed in another process/,
+    );
+    assert.equal(memStore.getSession(memSession1.id)?.record.model, "Qwen3.8-27B-4bit");
+
+    memStore.beginRun(memSession1.id, { turnId: "external_turn" });
+    assert.throws(
+      () =>
+        memStore.commitCheckpoint(
+          memSession1.id,
+          { model: "Qwen3.6-35B-A3B-4bit" },
+          undefined,
+          { requireIdle: true },
+        ),
+      /currently running/,
+    );
+    memStore.commitCheckpoint(memSession1.id, { status: "idle" }, {
+      type: "turn_completed",
+      turnId: "external_turn",
+    });
+    assert.throws(
+      () => memStore.beginRun(memSession1.id, { expectedLastSeq: 0 }),
+      /changed in another process/,
+    );
+    await memMgr2.close();
+    await memMgr1.close();
+
+    // 3. Injected commitCheckpoint write failure rolls back model, provider & contextLimit cleanly
+    class FailCommitStore extends InMemorySessionStore {
+      failCommits = false;
+      override commitCheckpoint(
+        id: string,
+        patch: Parameters<InMemorySessionStore["commitCheckpoint"]>[1],
+        event?: Parameters<InMemorySessionStore["commitCheckpoint"]>[2],
+        options?: Parameters<InMemorySessionStore["commitCheckpoint"]>[3],
+      ) {
+        if (this.failCommits) {
+          throw new Error("Injected checkpoint failure");
+        }
+        return super.commitCheckpoint(id, patch, event, options);
+      }
+    }
+    const failStore = new FailCommitStore();
+    const failMgr = new SessionManager({
+      store: failStore,
+      modelCatalog: catalog,
+      resolveProvider: () => omlxFast,
+      createTools: () => ({ tools: [], deferredHint: "" }),
+    });
+    const failSession = failMgr.createSession({
+      provider: omlxFast,
+      model: "Qwen3.6-35B-A3B-4bit",
+      cwd: tmpDir,
+    });
+    failStore.failCommits = true;
+    assert.throws(
+      () => failSession.setModel("Qwen3.8-27B-4bit"),
+      /Injected checkpoint failure/,
+    );
+    assert.equal(failSession.getRecord().model, "Qwen3.6-35B-A3B-4bit");
+    assert.equal(failSession.contextLimit, 32768);
+
+    assert.throws(
+      () => failSession.setProvider(openrouterFast, "z-ai/glm-5.3-flash"),
+      /Injected checkpoint failure/,
+    );
+    assert.equal(failSession.getRecord().providerId, "omlx");
+    assert.equal(failSession.getRecord().model, "Qwen3.6-35B-A3B-4bit");
+    assert.equal(failSession.contextLimit, 32768);
+
+    assert.throws(
+      () => failSession.setContextWindow(16384),
+      /Injected checkpoint failure/,
+    );
+    assert.equal(failSession.contextLimit, 32768);
+    assert.equal(failSession.getRecord().contextWindowOverride, null);
+    await failMgr.close();
+
+    // 4. Legacy session resume: loads history safely, blocks sendMessage AND compact until switched
+    const legacyDbPath = path.join(tmpDir, "legacy.db");
+    const unrestrictedStore = new SqliteSessionStore(legacyDbPath);
+    const unrestrictedMgr = new SessionManager({
+      store: unrestrictedStore,
+      resolveProvider: () => omlxFast,
+      createTools: () => ({ tools: [], deferredHint: "" }),
+    });
+    const legacySession = unrestrictedMgr.createSession({
+      provider: omlxFast,
+      model: "legacy-removed-model",
+      cwd: tmpDir,
+    });
+    await legacySession.sendMessage("saved legacy history");
+    await legacySession.sendMessage("second turn for summary compaction");
+    const legacyId = legacySession.id;
+
+    // Also persist a cloud session whose provider key will later be removed
+    const anthropicSavedMock = makeMock("anthropic");
+    const legacyCloudSession = unrestrictedMgr.createSession({
+      provider: anthropicSavedMock,
+      model: "claude-sonnet-5-5",
+      cwd: tmpDir,
+    });
+    await legacyCloudSession.sendMessage("saved anthropic history");
+    const legacyCloudId = legacyCloudSession.id;
+    await unrestrictedMgr.close();
+
+    let spyLegacyCalls = 0;
+    const spyOmlx: LLMProvider = {
+      id: "omlx",
+      async *streamTurn(req) {
+        spyLegacyCalls += 1;
+        yield* omlxFast.streamTurn(req);
+      },
+    };
+
+    const strictStore = new SqliteSessionStore(legacyDbPath);
+    const strictMgr = new SessionManager({
+      store: strictStore,
+      modelCatalog: catalog,
+      resolveProvider: (providerId) => {
+        if (providerId === "omlx") return spyOmlx;
+        throw new Error(`Missing ANTHROPIC_API_KEY for provider "${providerId}".`);
+      },
+      createTools: () => ({ tools: [], deferredHint: "" }),
+    });
+    const resumedLegacy = strictMgr.getSession(legacyId);
+    assert.ok(resumedLegacy);
+    assert.equal(resumedLegacy.getMessages().length, 4);
+    assert.equal(resumedLegacy.isCurrentModelAllowed(), false);
+    await assert.rejects(
+      () => resumedLegacy.sendMessage("blocked until switched"),
+      /Model "legacy-removed-model" is not allowed/,
+    );
+    // Forced compaction on a disallowed legacy model must also reject with ZERO provider calls
+    await assert.rejects(
+      () => resumedLegacy.compact({ forceSummarize: true }),
+      /Model "legacy-removed-model" is not allowed/,
+    );
+    assert.equal(
+      spyLegacyCalls,
+      0,
+      "Disallowed legacy session compaction must never invoke the provider",
+    );
+    assert.equal(resumedLegacy.isRunning, false);
+
+    resumedLegacy.setModel("Qwen3.8-27B-4bit");
+    assert.equal(resumedLegacy.isCurrentModelAllowed(), true);
+    const resumedTurn = await resumedLegacy.sendMessage("works after switching");
+    assert.equal(resumedTurn.ok, true);
+    assert.equal(spyLegacyCalls, 1);
+
+    // Cloud session whose provider is disabled AND whose API key is missing must STILL load
+    // so the user can read history and switch via setProvider()
+    const resumedCloud = strictMgr.getSession(legacyCloudId);
+    assert.ok(resumedCloud);
+    assert.equal(resumedCloud.getMessages().length, 2);
+    assert.equal(resumedCloud.isCurrentModelAllowed(), false);
+    assert.match(resumedCloud.providerUnavailableReason ?? "", /ANTHROPIC_API_KEY/);
+    await assert.rejects(
+      () => resumedCloud.sendMessage("cannot send without switching"),
+      /Provider "anthropic" is not allowed/,
+    );
+    resumedCloud.setProvider(omlxFast, "Qwen3.6-35B-A3B-4bit");
+    assert.equal(resumedCloud.providerUnavailableReason, null);
+    assert.equal(resumedCloud.isCurrentModelAllowed(), true);
+    const switchedCloudTurn = await resumedCloud.sendMessage("resumed on omlx");
+    assert.equal(switchedCloudTurn.ok, true);
+    await strictMgr.close();
+
+    await mgrB.close();
+    await mgrA.close();
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+
+  console.log(
+    "PASS: catalog enforcement, legacy resume & store concurrency guards (SQLite + InMemory)",
+  );
+}
+
+async function verifyInteractivePickerAndRenderer() {
+  // 1. Pure state machine: disabled skipping, filtering, viewport clamping, confirm/cancel
+  let state = createPickerState({
+    title: "Select provider",
+    options: [
+      { value: "anthropic", label: "anthropic", disabled: true, disabledReason: "missing key" },
+      { value: "openrouter", label: "openrouter" },
+      { value: "omlx", label: "omlx" },
+    ],
+    initialValue: "anthropic", // disabled -> must fall back to first enabled ("openrouter")
+    filterable: false,
+  });
+  assert.equal(state.cursor, 1);
+
+  state = reducePickerKey(state, { name: "down" });
+  assert.equal(state.cursor, 2);
+  // Wrapping down skips index 0 (disabled) and lands on 1
+  state = reducePickerKey(state, { name: "down" });
+  assert.equal(state.cursor, 1);
+  // Wrapping up skips index 0 (disabled) and lands on 2
+  state = reducePickerKey(state, { name: "up" });
+  assert.equal(state.cursor, 2);
+
+  state = reducePickerKey(state, { name: "return" });
+  assert.equal(state.status, "confirmed");
+  assert.equal(state.selectedValue, "omlx");
+
+  // Filter + viewport scrolling
+  let longState = createPickerState({
+    title: "Many models",
+    options: Array.from({ length: 10 }, (_, i) => ({
+      value: `model-${i}`,
+      label: `Model ${i}`,
+    })),
+    maxVisible: 4,
+    filterable: true,
+  });
+  for (let i = 0; i < 6; i++) {
+    longState = reducePickerKey(longState, { name: "down" });
+  }
+  assert.equal(longState.cursor, 6);
+  assert.equal(longState.scrollOffset, 3);
+  const frameText = stripVTControlCharacters(renderPickerLines(longState).join("\n"));
+  assert.ok(frameText.includes("↑ 3 more"));
+  assert.ok(frameText.includes("↓ 3 more"));
+
+  // Typing filter narrows to model-9 and backspace clears
+  longState = reducePickerKey(longState, { sequence: "9" });
+  assert.equal(longState.filter, "9");
+  assert.equal(longState.cursor, 0);
+  const filteredConfirm = reducePickerKey(longState, { name: "return" });
+  assert.equal(filteredConfirm.selectedValue, "model-9");
+
+  longState = reducePickerKey(longState, { name: "backspace" });
+  assert.equal(longState.filter, "");
+
+  // 2. Simulated TTY stream tests: 2-step provider -> model, Esc back, Ctrl+C abort, cleanup
+  const createMockTty = () => {
+    const emitter = new EventEmitter();
+    const rawHistory: boolean[] = [];
+    const chunks: string[] = [];
+    const input: PickerInputStream & EventEmitter = Object.assign(emitter, {
+      isTTY: true,
+      isRaw: false,
+      setRawMode(mode: boolean) {
+        this.isRaw = mode;
+        rawHistory.push(mode);
+      },
+      resume() {},
+      pause() {},
+    });
+    const output = {
+      rows: 24,
+      columns: 80,
+      write(chunk: string) {
+        chunks.push(chunk);
+      },
+    };
+    return { input, output, rawHistory, chunks };
+  };
+
+  const catalog = loadModelCatalog();
+
+  // Flow A: open /use with OPENROUTER_API_KEY set (anthropic disabled), choose openrouter,
+  // see cross-provider history warning, press Esc to go back, choose omlx -> Qwen3.8-27B-4bit
+  {
+    const { input, output, rawHistory, chunks } = createMockTty();
+    const pickPromise = pickProviderAndModel({
+      catalog,
+      env: { OPENROUTER_API_KEY: "test-key" },
+      activeProviderId: "omlx",
+      activeModel: "Qwen3.6-35B-A3B-4bit",
+      historyMessageCount: 4,
+      input,
+      output,
+      skipEmitKeypressEvents: true,
+    });
+
+    // Initially highlighted on active provider "omlx" (index 2). Move up -> "openrouter" (index 1)
+    input.emit("keypress", "", { name: "up" });
+    input.emit("keypress", "\r", { name: "return" });
+    await new Promise((r) => setImmediate(r));
+
+    const midOutput = stripVTControlCharacters(chunks.join(""));
+    assert.ok(
+      midOutput.includes("4 existing history messages to openrouter"),
+      "Cross-provider switch must display history notice",
+    );
+
+    // Esc back to provider list (should remember openrouter), move down to omlx, confirm
+    input.emit("keypress", "\x1b", { name: "escape" });
+    await new Promise((r) => setImmediate(r));
+    input.emit("keypress", "", { name: "down" });
+    input.emit("keypress", "\r", { name: "return" });
+    await new Promise((r) => setImmediate(r));
+
+    // In omlx models, cursor starts on current Qwen3.6 -> move down to Qwen3.8 -> confirm
+    input.emit("keypress", "", { name: "down" });
+    input.emit("keypress", "\r", { name: "return" });
+
+    const choice = await pickPromise;
+    assert.deepEqual(choice, {
+      providerId: "omlx",
+      model: "Qwen3.8-27B-4bit",
+    });
+    assert.equal(input.isRaw, false, "Raw mode must be restored on exit");
+    assert.equal(input.listenerCount("keypress"), 0, "No keypress listener leaks");
+    assert.ok(rawHistory.includes(true) && rawHistory.at(-1) === false);
+    const fullOutput = chunks.join("");
+    assert.ok(fullOutput.includes("\x1b[?25l"), "Picker hides cursor while open");
+    assert.ok(fullOutput.includes("\x1b[?25h"), "Picker restores cursor on exit");
+  }
+
+  // Flow B: Ctrl+C in pickModelForProvider aborts cleanly and restores terminal
+  {
+    const { input, output, chunks } = createMockTty();
+    const pickPromise = pickModelForProvider({
+      catalog,
+      providerId: "omlx",
+      activeModel: "Qwen3.6-35B-A3B-4bit",
+      input,
+      output,
+      skipEmitKeypressEvents: true,
+    });
+    input.emit("keypress", "\x03", { name: "c", ctrl: true });
+    const res = await pickPromise;
+    assert.equal(res.status, "aborted");
+    assert.equal(input.isRaw, false);
+    assert.equal(input.listenerCount("keypress"), 0);
+    assert.ok(chunks.join("").includes("\x1b[?25h"));
+  }
+
+  // Flow C: runSelectPicker returns cancelled on Esc + handles wrapped rows in narrow terminals
+  {
+    const { input, output, chunks } = createMockTty();
+    output.columns = 24;
+    const longNotice =
+      "Next turn will send 12 existing history messages to openrouter.";
+    const p = runSelectPicker({
+      title: "Narrow terminal test",
+      notice: longNotice,
+      options: [
+        { value: "a", label: "deepseek/deepseek-v4.1-flash-1017" },
+        { value: "b", label: "z-ai/glm-5.3-flash" },
+      ],
+      input,
+      output,
+      skipEmitKeypressEvents: true,
+    });
+
+    const logicalCount = renderPickerLines(
+      createPickerState({
+        title: "Narrow terminal test",
+        notice: longNotice,
+        options: [
+          { value: "a", label: "deepseek/deepseek-v4.1-flash-1017" },
+          { value: "b", label: "z-ai/glm-5.3-flash" },
+        ],
+      }),
+    ).length;
+    const expectedPhysical = countPhysicalRows(
+      renderPickerLines(
+        createPickerState({
+          title: "Narrow terminal test",
+          notice: longNotice,
+          options: [
+            { value: "a", label: "deepseek/deepseek-v4.1-flash-1017" },
+            { value: "b", label: "z-ai/glm-5.3-flash" },
+          ],
+        }),
+      ),
+      24,
+    );
+    assert.ok(
+      expectedPhysical > logicalCount,
+      "Narrow terminal fixture should wrap beyond logical line count",
+    );
+
+    input.emit("keypress", "", { name: "down" });
+    input.emit("keypress", "\x1b", { name: "escape" });
+    assert.deepEqual(await p, { status: "cancelled" });
+    assert.equal(input.listenerCount("keypress"), 0);
+    assert.ok(
+      chunks.join("").includes(`\x1b[${expectedPhysical}A\r\x1b[J`),
+      `Picker clear must move up by physical wrapped rows (${expectedPhysical}), not logical lines (${logicalCount})`,
+    );
+  }
+
+  // Flow D: TerminalController TTY lifecycle — readLine -> picker handoff -> readLine -> EOF resolves cleanly
+  {
+    const rawModes: boolean[] = [];
+    const termIn = Object.assign(new PassThrough(), {
+      isTTY: true,
+      isRaw: false,
+      setRawMode(mode: boolean) {
+        this.isRaw = mode;
+        rawModes.push(mode);
+      },
+    });
+    const termOut = Object.assign(new PassThrough(), {
+      isTTY: true,
+      rows: 24,
+      columns: 80,
+    });
+    const controller = new TerminalController(termIn, termOut);
+    assert.equal(controller.isInteractive, true);
+
+    const line1Promise = controller.readLine("you › ");
+    termIn.write("first command\n");
+    assert.equal(await line1Promise, "first command");
+
+    // Hand off to interactive picker and ensure readline does not collide
+    const picked = await controller.withExclusiveInput(async () => {
+      const pickP = pickModelForProvider({
+        catalog,
+        providerId: "omlx",
+        activeModel: "Qwen3.6-35B-A3B-4bit",
+        input: termIn,
+        output: termOut,
+      });
+      await new Promise((r) => setImmediate(r));
+      termIn.write("\x1b[B\r"); // Down arrow + Enter -> Qwen3.8-27B-4bit
+      return pickP;
+    });
+    assert.deepEqual(picked, { status: "confirmed", value: "Qwen3.8-27B-4bit" });
+    assert.equal(termIn.isRaw, false);
+    assert.ok(rawModes.includes(true) && rawModes.at(-1) === false);
+
+    // Subsequent readLine must work after picker returns
+    const line2Promise = controller.readLine("you › ");
+    termIn.write("second command\n");
+    assert.equal(await line2Promise, "second command");
+
+    // Closing stdin (EOF) while a TTY readLine is pending MUST settle promptly to null (never hang)
+    const pendingOnEof = controller.readLine("you › ");
+    termIn.end();
+    const eofResult = await Promise.race([
+      pendingOnEof,
+      new Promise<string>((resolve) => setTimeout(() => resolve("TIMED_OUT"), 500)),
+    ]);
+    assert.equal(
+      eofResult,
+      null,
+      "Pending TTY readLine must resolve to null on EOF instead of hanging",
+    );
+    controller.close();
+  }
+
+  // 3. Renderer promptLabel with context + renderModels live/configured/filter/showAll modes
+  const outChunks: string[] = [];
+  const renderer = createChalkRenderer({
+    out: { write: (s) => outChunks.push(s) },
+    err: { write: () => {} },
+  });
+  const labelWithCtx = stripVTControlCharacters(
+    renderer.promptLabel({ providerId: "omlx", model: "Qwen3.6-35B-A3B-4bit" }),
+  );
+  assert.ok(labelWithCtx.includes("omlx:Qwen3.6-35B-A3B-4bit"));
+  assert.ok(labelWithCtx.includes("you › "));
+
+  const manyModels = Array.from({ length: 40 }, (_, i) => `vendor/model-${String(i).padStart(2, "0")}`);
+  manyModels.push("z-ai/glm-5.3-flash");
+  renderer.renderModels("openrouter", manyModels, "z-ai/glm-5.3-flash", {
+    allowedModelIds: new Set(["z-ai/glm-5.3-flash", "vendor/model-39"]),
+    source: "live",
+  });
+  const modelsText = stripVTControlCharacters(outChunks.join(""));
+  assert.ok(modelsText.includes("41 live · 2 enabled in models.json"));
+  assert.ok(modelsText.includes("z-ai/glm-5.3-flash [active]"));
+  assert.ok(modelsText.includes("vendor/model-39 [enabled]"));
+  assert.ok(modelsText.includes("/models --all or /models <filter>"));
+
+  // Configured fallback must NOT label models as "live"
+  outChunks.length = 0;
+  renderer.renderModels("omlx", ["Qwen3.6-35B-A3B-4bit", "Qwen3.8-27B-4bit"], "Qwen3.6-35B-A3B-4bit", {
+    allowedModelIds: new Set(["Qwen3.6-35B-A3B-4bit", "Qwen3.8-27B-4bit"]),
+    source: "configured",
+  });
+  const configuredText = stripVTControlCharacters(outChunks.join(""));
+  assert.ok(configuredText.includes("Configured models on omlx (2 configured in models.json)"));
+  assert.equal(configuredText.includes("live"), false);
+
+  // `--all` and filter expose every matching model without the 30-row cap
+  outChunks.length = 0;
+  renderer.renderModels("openrouter", manyModels, "z-ai/glm-5.3-flash", {
+    allowedModelIds: new Set(["z-ai/glm-5.3-flash"]),
+    source: "live",
+    showAll: true,
+  });
+  const allText = stripVTControlCharacters(outChunks.join(""));
+  assert.ok(allText.includes("vendor/model-38"));
+  assert.equal(allText.includes("more (use /models"), false);
+
+  outChunks.length = 0;
+  renderer.renderModels("openrouter", manyModels, "z-ai/glm-5.3-flash", {
+    allowedModelIds: new Set(["z-ai/glm-5.3-flash"]),
+    source: "live",
+    filter: "model-3",
+  });
+  const filteredText = stripVTControlCharacters(outChunks.join(""));
+  assert.ok(filteredText.includes('matching "model-3"'));
+  assert.ok(filteredText.includes("vendor/model-39"));
+  assert.equal(filteredText.includes("vendor/model-00"), false);
+
+  console.log("PASS: interactive picker state machine, TerminalController TTY handoff & renderer updates");
+}
+
+function verifyCliHelp() {
+  const cli = fileURLToPath(new URL("./index.ts", import.meta.url));
+  const help = execFileSync(process.execPath, ["--import", "tsx", cli, "--help"], {
+    encoding: "utf8",
+    timeout: 5_000,
+  });
+  assert.match(help, /^Usage: my-pie \[options\]/m);
+  assert.match(help, /--config <path>.*bundled models\.json/);
+  console.log("PASS: installed CLI name and catalog path in help");
+}
+
+verifyCliHelp();
 await verifyToolCallAndErrorRecovery();
 await verifyMaxIterationsCap();
 await verifyMidConversationProviderSwitch();
@@ -2944,3 +3832,6 @@ await verifySessionHardeningRegressions();
 await verifyFiveToolCoreSurfaceAndSymlinkContainment();
 await verifyMultimodalReadFileProvidersCompactionAndPersistence();
 await verifyBashToolLifecycleAndAdversarialCases();
+await verifyModelCatalogAndSeedConfig();
+await verifyCatalogEnforcementAndConcurrencyGuards();
+await verifyInteractivePickerAndRenderer();
