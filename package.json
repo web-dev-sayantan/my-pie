@@ -17,6 +17,7 @@
     "@anthropic-ai/sdk": "^1.17.0",
     "chalk": "^6.0.1",
     "dotenv": "^18.0.10",
+    "markdansi": "^0.3.9",
     "openai": "^7.71.0",
     "zod": "^4.6.7"
   },

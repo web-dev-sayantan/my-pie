@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { stripVTControlCharacters } from "node:util";
 import { z } from "zod";
 import {
   ContextTracker,
@@ -641,6 +642,64 @@ function verifyChalkRenderer() {
   assert.ok(renderer.promptLabel().includes("you"));
 
   console.log("PASS: chalk renderer output, ANSI stripping & stream flushing");
+}
+
+function verifyTerminalMarkdown() {
+  const chunks: string[] = [];
+  const renderer = createChalkRenderer({
+    out: { isTTY: true, columns: 40, write: (text) => chunks.push(text) },
+    err: { write: (text) => chunks.push(text) },
+  });
+  const output = () => stripVTControlCharacters(chunks.join(""));
+  const delta = (text: string) => renderer.renderEvent({ type: "text_delta", text });
+
+  delta("## Che");
+  delta("cklist\n\n- **Read");
+  assert.match(output(), /\nChecklist\n/, "Completed lines appear before the turn ends");
+  delta("y**\n\n``");
+  delta('`ts\n  const sample = "**literal**";\n``');
+  delta("`\n\n| Check | Result |\n| --- | --- |\n| Build | pass |");
+  assert.match(output(), /\n- Ready\n/);
+  assert.match(output(), /\n  const sample = "\*\*literal\*\*";\n/);
+  assert.doesNotMatch(output(), /```|\| ---/);
+  delta("\n\nBefore **tool**");
+  renderer.renderEvent({
+    type: "tool_start", id: "c1", name: "read_file", input: { path: "package.json" },
+  });
+  renderer.renderEvent({
+    type: "tool_end", id: "c1", name: "read_file", output: "**file content**", isError: false,
+  });
+  assert.match(output(), /│ Build\s+│ pass\s+│[\s\S]*Before tool\n\n  ▸ read_file/);
+  assert.match(output(), /✓ read_file → \*\*file content\*\*/);
+
+  renderer.renderEvent({ type: "iteration_start", iteration: 2 });
+  delta("Using `package.json`");
+  renderer.renderEvent({
+    type: "turn_end",
+    stopReason: "end_turn",
+    usage: { inputTokens: 12, promptTokens: 12, outputTokens: 3, cacheReadTokens: 0, cacheWriteTokens: 0 },
+  });
+  assert.match(output(), /assistant ›\nUsing package\.json\n  ↳ in 12/);
+
+  // A cancelled turn can end without a closing fence or a turn_end event.
+  delta("```ts\nconst partial = true;");
+  renderer.renderInfo("Turn cancelled (history rolled back).");
+  renderer.renderTurnSeparator();
+  delta("## Retry\n\n- **Clean**");
+  renderer.renderError("Connection refused");
+  assert.match(output(), /const partial = true;\n• Turn cancelled/);
+  assert.match(output(), /assistant ›\nRetry\n\n- Clean\n\nerror › Connection refused/);
+  assert.equal(output().match(/const partial/g)?.length, 1);
+
+  const redirected: string[] = [];
+  const pipe = createChalkRenderer({ out: { isTTY: false, write: (text) => redirected.push(text) } });
+  pipe.renderEvent({ type: "text_delta", text: "## Raw **Mark" });
+  assert.ok(redirected.join("").endsWith("## Raw **Mark"), "Piped text appears immediately");
+  pipe.renderEvent({ type: "text_delta", text: "down**\n" });
+  pipe.renderTurnSeparator();
+  assert.ok(redirected.join("").includes("## Raw **Markdown**\n"));
+
+  console.log("PASS: terminal Markdown streaming, tool and cancellation boundaries, raw pipe output");
 }
 
 async function verifyAbortAndAtomicRollback() {
@@ -2875,6 +2934,7 @@ verifyOpenAICompatibleAndOpenRouterCaching();
 await verifyHybridDeferredToolsPreserveCache();
 await verifyCoreFileTools();
 verifyChalkRenderer();
+verifyTerminalMarkdown();
 await verifyAbortAndAtomicRollback();
 await verifyContextTrackingAndCompaction();
 await verifyToolContextAndSignalAbort();
