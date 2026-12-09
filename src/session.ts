@@ -9,6 +9,12 @@ import {
   type ContextBreakdown,
 } from "./context.js";
 import { runAgentLoop } from "./loop.js";
+import {
+  assertAllowedSelection,
+  isModelAllowed,
+  resolveCatalogContextWindow,
+  type ModelCatalog,
+} from "./model-catalog.js";
 import { createProviderById } from "./providers/registry.js";
 import type {
   MidTurnSessionEventPayload,
@@ -55,6 +61,7 @@ export interface AgentSessionRuntimeConfig {
   baseSystemPrompt: string;
   turnTimeoutMs?: number;
   compactThreshold?: number;
+  modelCatalog?: ModelCatalog;
 }
 
 function generateId(prefix: string): string {
@@ -77,6 +84,35 @@ function isAbortError(err: unknown): boolean {
 
 function isTimeoutError(err: unknown): boolean {
   return err instanceof Error && err.name === "TimeoutError";
+}
+
+const UNAVAILABLE_PROVIDER_ERROR = Symbol("unavailableProviderError");
+
+type PossiblyUnavailableProvider = LLMProvider & {
+  [UNAVAILABLE_PROVIDER_ERROR]?: Error;
+};
+
+/**
+ * Fallback adapter used when resuming a persisted session whose saved provider
+ * cannot be instantiated right now (e.g. API key removed from `.env`).
+ * Allows reading history and switching via `setProvider()` while surfacing the
+ * original credential error if any operation tries to invoke the provider.
+ */
+function createUnavailableProvider(
+  providerId: string,
+  cause: unknown,
+): PossiblyUnavailableProvider {
+  const error = cause instanceof Error ? cause : new Error(String(cause));
+  return {
+    id: providerId,
+    [UNAVAILABLE_PROVIDER_ERROR]: error,
+    async *streamTurn() {
+      throw error;
+    },
+    async listModels() {
+      throw error;
+    },
+  };
 }
 
 /**
@@ -103,6 +139,7 @@ export class AgentSession {
   private readonly systemPrompt: string;
   private readonly turnTimeoutMs?: number;
   private readonly compactThreshold: number;
+  private readonly modelCatalog?: ModelCatalog;
   private readonly subscribers = new Set<SessionEventListener>();
 
   private provider: LLMProvider;
@@ -143,12 +180,14 @@ export class AgentSession {
       : config.baseSystemPrompt;
     this.turnTimeoutMs = config.turnTimeoutMs;
     this.compactThreshold = config.compactThreshold ?? DEFAULT_COMPACT_THRESHOLD;
+    this.modelCatalog = config.modelCatalog;
 
     this.messages = structuredClone(persisted.state.messages);
     const limit = resolveContextWindow(
       this.provider.id,
       this.model,
-      this.contextWindowOverride ?? undefined,
+      this.contextWindowOverride ??
+        resolveCatalogContextWindow(this.modelCatalog, this.provider.id, this.model),
     );
     this.contextTracker = new ContextTracker(limit);
     this.contextTracker.restoreState(persisted.state.contextTracker);
@@ -168,6 +207,26 @@ export class AgentSession {
 
   get isRunning(): boolean {
     return this.status === "running";
+  }
+
+  /**
+   * Returns whether this session's current `(provider, model)` pair is permitted
+   * by the active `ModelCatalog` (always `true` when no catalog is configured).
+   */
+  isCurrentModelAllowed(): boolean {
+    if (!this.modelCatalog) return true;
+    return isModelAllowed(this.modelCatalog, this.provider.id, this.model);
+  }
+
+  /**
+   * If this session was resumed while its saved provider could not be initialized
+   * (e.g. missing API key), returns the reason; otherwise `null`.
+   */
+  get providerUnavailableReason(): string | null {
+    const err = (this.provider as PossiblyUnavailableProvider)[
+      UNAVAILABLE_PROVIDER_ERROR
+    ];
+    return err ? err.message : null;
   }
 
   getRecord(): SessionRecord {
@@ -250,13 +309,14 @@ export class AgentSession {
     this.cancel();
   }
 
-  async listModels(): Promise<string[] | null> {
+  async listModels(options?: { signal?: AbortSignal }): Promise<string[] | null> {
     if (!this.provider.listModels) return null;
-    return this.provider.listModels();
+    return this.provider.listModels(options);
   }
 
   setTitle(nextTitle: string): SessionRecord {
     this.assertNotClosing();
+    this.assertIdle();
     const cleaned = nextTitle.trim();
     if (!cleaned) {
       throw new Error("Session title cannot be empty.");
@@ -269,6 +329,7 @@ export class AgentSession {
         action: "title_changed",
         detail: `Renamed session → "${cleaned}"`,
       },
+      { requireIdle: true, expectedLastSeq: this.lastSeq },
     );
     this.title = cleaned;
     this.syncRecordMeta(record);
@@ -287,6 +348,7 @@ export class AgentSession {
         action: "cache_changed",
         detail: `Prompt caching: ${enabled ? "on" : "off"}`,
       },
+      { requireIdle: true, expectedLastSeq: this.lastSeq },
     );
     this.promptCaching = enabled;
     this.syncRecordMeta(record);
@@ -302,10 +364,11 @@ export class AgentSession {
     }
     const normalized = Math.floor(limitTokens);
     const prevOverride = this.contextWindowOverride;
+    const prevLimit = this.contextTracker.limit;
     const prevTracker = this.contextTracker.snapshotState();
-    this.contextWindowOverride = normalized;
-    this.contextTracker.setLimit(normalized);
     try {
+      this.contextWindowOverride = normalized;
+      this.contextTracker.setLimit(normalized);
       const { record, event } = this.store.commitCheckpoint(
         this.id,
         {
@@ -317,12 +380,14 @@ export class AgentSession {
           action: "context_window_changed",
           detail: `Context window set to ${normalized} tokens`,
         },
+        { requireIdle: true, expectedLastSeq: this.lastSeq },
       );
       this.syncRecordMeta(record);
       if (event) this.emitEvent(event);
       return this.getRecord();
     } catch (err) {
       this.contextWindowOverride = prevOverride;
+      this.contextTracker.setLimit(prevLimit);
       this.contextTracker.restoreState(prevTracker);
       throw err;
     }
@@ -335,18 +400,23 @@ export class AgentSession {
     if (!cleaned) {
       throw new Error("Model name cannot be empty.");
     }
+    if (this.modelCatalog) {
+      assertAllowedSelection(this.modelCatalog, this.provider.id, cleaned);
+    }
     const prevModel = this.model;
+    const prevLimit = this.contextTracker.limit;
     const prevTracker = this.contextTracker.snapshotState();
-    this.model = cleaned;
-    this.contextTracker.setLimit(
-      resolveContextWindow(
-        this.provider.id,
-        this.model,
-        this.contextWindowOverride ?? undefined,
-      ),
-    );
-    this.contextTracker.invalidateExact();
     try {
+      this.model = cleaned;
+      this.contextTracker.setLimit(
+        resolveContextWindow(
+          this.provider.id,
+          this.model,
+          this.contextWindowOverride ??
+            resolveCatalogContextWindow(this.modelCatalog, this.provider.id, this.model),
+        ),
+      );
+      this.contextTracker.invalidateExact();
       const { record, event } = this.store.commitCheckpoint(
         this.id,
         {
@@ -358,12 +428,14 @@ export class AgentSession {
           action: "model_changed",
           detail: `Switched model → ${this.provider.id}:${this.model}`,
         },
+        { requireIdle: true, expectedLastSeq: this.lastSeq },
       );
       this.syncRecordMeta(record);
       if (event) this.emitEvent(event);
       return this.getRecord();
     } catch (err) {
       this.model = prevModel;
+      this.contextTracker.setLimit(prevLimit);
       this.contextTracker.restoreState(prevTracker);
       throw err;
     }
@@ -372,20 +444,29 @@ export class AgentSession {
   setProvider(nextProvider: LLMProvider, nextModel: string): SessionRecord {
     this.assertNotClosing();
     this.assertIdle();
+    const cleaned = nextModel.trim();
+    if (!cleaned) {
+      throw new Error("Model name cannot be empty.");
+    }
+    if (this.modelCatalog) {
+      assertAllowedSelection(this.modelCatalog, nextProvider.id, cleaned);
+    }
     const prevProvider = this.provider;
     const prevModel = this.model;
+    const prevLimit = this.contextTracker.limit;
     const prevTracker = this.contextTracker.snapshotState();
-    this.provider = nextProvider;
-    this.model = nextModel;
-    this.contextTracker.setLimit(
-      resolveContextWindow(
-        this.provider.id,
-        this.model,
-        this.contextWindowOverride ?? undefined,
-      ),
-    );
-    this.contextTracker.invalidateExact();
     try {
+      this.provider = nextProvider;
+      this.model = cleaned;
+      this.contextTracker.setLimit(
+        resolveContextWindow(
+          this.provider.id,
+          this.model,
+          this.contextWindowOverride ??
+            resolveCatalogContextWindow(this.modelCatalog, this.provider.id, this.model),
+        ),
+      );
+      this.contextTracker.invalidateExact();
       const { record, event } = this.store.commitCheckpoint(
         this.id,
         {
@@ -398,6 +479,7 @@ export class AgentSession {
           action: "provider_changed",
           detail: `Switched → ${this.provider.id}:${this.model} (kept ${this.messages.length} history messages)`,
         },
+        { requireIdle: true, expectedLastSeq: this.lastSeq },
       );
       this.syncRecordMeta(record);
       if (event) this.emitEvent(event);
@@ -405,6 +487,7 @@ export class AgentSession {
     } catch (err) {
       this.provider = prevProvider;
       this.model = prevModel;
+      this.contextTracker.setLimit(prevLimit);
       this.contextTracker.restoreState(prevTracker);
       throw err;
     }
@@ -415,9 +498,9 @@ export class AgentSession {
     this.assertIdle();
     const prevMessages = structuredClone(this.messages);
     const prevTracker = this.contextTracker.snapshotState();
-    this.messages.length = 0;
-    this.contextTracker.resetSession();
     try {
+      this.messages.length = 0;
+      this.contextTracker.resetSession();
       const { record, event } = this.store.commitCheckpoint(
         this.id,
         { state: this.snapshotState() },
@@ -426,6 +509,7 @@ export class AgentSession {
           action: "cleared",
           detail: "Conversation cleared.",
         },
+        { requireIdle: true, expectedLastSeq: this.lastSeq },
       );
       this.syncRecordMeta(record);
       if (event) this.emitEvent(event);
@@ -442,12 +526,12 @@ export class AgentSession {
     this.assertIdle();
     const prevMessages = structuredClone(this.messages);
     const prevTracker = this.contextTracker.snapshotState();
-    const restored = this.contextTracker.restoreLastCompaction();
-    if (!restored) {
-      return { restored: false, messageCount: this.messages.length };
-    }
-    this.messages.splice(0, this.messages.length, ...restored);
     try {
+      const restored = this.contextTracker.restoreLastCompaction();
+      if (!restored) {
+        return { restored: false, messageCount: this.messages.length };
+      }
+      this.messages.splice(0, this.messages.length, ...restored);
       const { record, event } = this.store.commitCheckpoint(
         this.id,
         { state: this.snapshotState() },
@@ -456,6 +540,7 @@ export class AgentSession {
           action: "restored",
           detail: `Restored pre-compaction history (${this.messages.length} messages).`,
         },
+        { requireIdle: true, expectedLastSeq: this.lastSeq },
       );
       this.syncRecordMeta(record);
       if (event) this.emitEvent(event);
@@ -490,6 +575,9 @@ export class AgentSession {
   ): Promise<CompactionResult> {
     this.assertNotClosing();
     this.assertIdle();
+    if (this.modelCatalog) {
+      assertAllowedSelection(this.modelCatalog, this.provider.id, this.model);
+    }
 
     const controller = new AbortController();
     const preMessages = structuredClone(this.messages);
@@ -499,6 +587,7 @@ export class AgentSession {
     try {
       const { record: startRecord } = this.store.beginRun(this.id, {
         turnId: null,
+        expectedLastSeq: this.lastSeq,
       });
       runClaimed = true;
       this.activeTurnController = controller;
@@ -605,6 +694,9 @@ export class AgentSession {
     if (!userText) {
       throw new Error("Message content cannot be empty.");
     }
+    if (this.modelCatalog) {
+      assertAllowedSelection(this.modelCatalog, this.provider.id, this.model);
+    }
 
     const turnId = generateId("turn");
     const preTurnMessages = structuredClone(this.messages);
@@ -623,6 +715,7 @@ export class AgentSession {
         this.id,
         {
           turnId,
+          expectedLastSeq: this.lastSeq,
           event: {
             type: "user_message",
             turnId,
@@ -853,6 +946,7 @@ export interface SessionManagerOptions {
   defaultTurnTimeoutMs?: number;
   defaultCompactThreshold?: number;
   defaultContextWindowOverride?: number;
+  modelCatalog?: ModelCatalog;
   env?: NodeJS.ProcessEnv;
 }
 
@@ -894,6 +988,7 @@ export class SessionManager {
   private readonly defaultTurnTimeoutMs?: number;
   private readonly defaultCompactThreshold: number;
   private readonly defaultContextWindowOverride?: number;
+  private readonly modelCatalog?: ModelCatalog;
   private readonly liveSessions = new Map<string, AgentSession>();
 
   constructor(options: SessionManagerOptions) {
@@ -909,6 +1004,7 @@ export class SessionManager {
     this.defaultCompactThreshold =
       options.defaultCompactThreshold ?? DEFAULT_COMPACT_THRESHOLD;
     this.defaultContextWindowOverride = options.defaultContextWindowOverride;
+    this.modelCatalog = options.modelCatalog;
 
     this.recoveredInterruptedCount = this.store.recoverInterruptedSessions();
   }
@@ -925,6 +1021,14 @@ export class SessionManager {
       );
     }
 
+    const cleanedModel = options.model.trim();
+    if (!cleanedModel) {
+      throw new Error("Model name cannot be empty.");
+    }
+    if (this.modelCatalog) {
+      assertAllowedSelection(this.modelCatalog, provider.id, cleanedModel);
+    }
+
     const id = generateId("ses");
     const cwd = path.resolve(options.cwd ?? process.cwd());
     const contextWindowOverride =
@@ -934,8 +1038,9 @@ export class SessionManager {
     const initialTracker = new ContextTracker(
       resolveContextWindow(
         provider.id,
-        options.model,
-        contextWindowOverride ?? undefined,
+        cleanedModel,
+        contextWindowOverride ??
+          resolveCatalogContextWindow(this.modelCatalog, provider.id, cleanedModel),
       ),
     );
     const initialState: SessionStateSnapshot = {
@@ -948,7 +1053,7 @@ export class SessionManager {
       title: options.title?.trim() || DEFAULT_SESSION_TITLE,
       cwd,
       providerId: provider.id,
-      model: options.model,
+      model: cleanedModel,
       promptCaching: options.promptCaching ?? true,
       contextWindowOverride,
       state: initialState,
@@ -995,19 +1100,37 @@ export class SessionManager {
 
   /**
    * Load an existing session by exact ID or unique prefix.
-   * Returns the cached live `AgentSession` if already loaded in memory.
+   * Returns the cached live `AgentSession` if already loaded in memory,
+   * unless `options.reload` is true (which refreshes an idle session from the store).
    */
-  getSession(idOrPrefix: string): AgentSession | null {
+  getSession(
+    idOrPrefix: string,
+    options?: { reload?: boolean },
+  ): AgentSession | null {
     const resolvedId = this.resolveSessionId(idOrPrefix);
     if (!resolvedId) return null;
 
     const cached = this.liveSessions.get(resolvedId);
-    if (cached) return cached;
+    if (cached) {
+      if (!options?.reload) return cached;
+      if (cached.isRunning) {
+        throw new Error(
+          `Cannot reload running session "${resolvedId}". Cancel or wait for it to finish.`,
+        );
+      }
+      this.liveSessions.delete(resolvedId);
+    }
 
     const persisted = this.store.getSession(resolvedId);
     if (!persisted) return null;
 
-    const provider = this.resolveProviderFn(persisted.record.providerId);
+    let provider: LLMProvider;
+    try {
+      provider = this.resolveProviderFn(persisted.record.providerId);
+    } catch (err) {
+      provider = createUnavailableProvider(persisted.record.providerId, err);
+    }
+
     const session = this.instantiateSession(persisted, provider);
     this.liveSessions.set(resolvedId, session);
     return session;
@@ -1069,6 +1192,7 @@ export class SessionManager {
       baseSystemPrompt: this.baseSystemPrompt,
       turnTimeoutMs: this.defaultTurnTimeoutMs,
       compactThreshold: this.defaultCompactThreshold,
+      modelCatalog: this.modelCatalog,
     });
   }
 }

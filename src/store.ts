@@ -177,6 +177,15 @@ export interface BeginRunOptions {
   turnId?: string | null;
   /** Optional initial event (`user_message`) written in the same transaction. */
   event?: RunStartSessionEventPayload;
+  /** Optimistic concurrency guard: reject if persisted `last_seq` differs. */
+  expectedLastSeq?: number;
+}
+
+export interface CommitCheckpointOptions {
+  /** Reject if the session is currently `running` (e.g. another terminal holds an active turn). */
+  requireIdle?: boolean;
+  /** Optimistic concurrency guard: reject if persisted `last_seq` differs. */
+  expectedLastSeq?: number;
 }
 
 export interface CommitResult {
@@ -219,6 +228,7 @@ export interface SessionStore {
     id: string,
     patch: SessionCheckpointPatch,
     event?: CheckpointSessionEventPayload,
+    options?: CommitCheckpointOptions,
   ): CommitResult;
   appendEvent(
     sessionId: string,
@@ -550,6 +560,14 @@ export class SqliteSessionStore implements SessionStore {
         const ownerPid =
           existing.owner_pid === null ? null : Number(existing.owner_pid);
         if (ownerPid !== null && !this.isProcessAlive(ownerPid)) {
+          if (
+            options.expectedLastSeq !== undefined &&
+            currentSeq !== options.expectedLastSeq
+          ) {
+            throw new Error(
+              `Session "${id}" changed in another process (expected seq ${options.expectedLastSeq}, found ${currentSeq}). Reload the session before continuing.`,
+            );
+          }
           // Owner process died after our startup — recover the stale run inline before claiming.
           currentSeq += 1;
           const recoveryAt = nowIso();
@@ -574,6 +592,13 @@ export class SqliteSessionStore implements SessionStore {
             `Session "${id}" is already running${ownerPid !== null ? ` in process ${ownerPid}` : ""}. Cancel or wait for it to finish.`,
           );
         }
+      } else if (
+        options.expectedLastSeq !== undefined &&
+        currentSeq !== options.expectedLastSeq
+      ) {
+        throw new Error(
+          `Session "${id}" changed in another process (expected seq ${options.expectedLastSeq}, found ${currentSeq}). Reload the session before continuing.`,
+        );
       }
 
       const timestamp = nowIso();
@@ -646,6 +671,7 @@ export class SqliteSessionStore implements SessionStore {
     id: string,
     patch: SessionCheckpointPatch,
     event?: CheckpointSessionEventPayload,
+    options?: CommitCheckpointOptions,
   ): CommitResult {
     return this.inTransaction(() => {
       const existing = this.db
@@ -653,16 +679,33 @@ export class SqliteSessionStore implements SessionStore {
           `
           SELECT
             id, title, cwd, provider_id, model, prompt_caching,
-            context_window_override, status, message_count, last_seq,
+            context_window_override, status, owner_pid, message_count, last_seq,
             created_at, updated_at
           FROM sessions
           WHERE id = ?
           `,
         )
-        .get(id) as SessionRow | undefined;
+        .get(id) as (SessionRow & { owner_pid: number | null }) | undefined;
 
       if (!existing) {
         throw new Error(`Session "${id}" not found.`);
+      }
+
+      if (options?.requireIdle && existing.status === "running") {
+        const ownerPid =
+          existing.owner_pid === null ? null : Number(existing.owner_pid);
+        throw new Error(
+          `Session "${id}" is currently running${ownerPid !== null ? ` in process ${ownerPid}` : ""}. Wait for it to finish before modifying it.`,
+        );
+      }
+
+      if (
+        options?.expectedLastSeq !== undefined &&
+        Number(existing.last_seq) !== options.expectedLastSeq
+      ) {
+        throw new Error(
+          `Session "${id}" changed in another process (expected seq ${options.expectedLastSeq}, found ${existing.last_seq}). Reload the session before continuing.`,
+        );
       }
 
       const sets: string[] = [];
@@ -981,6 +1024,14 @@ export class InMemorySessionStore implements SessionStore {
 
     if (entry.record.status === "running") {
       if (entry.ownerPid !== null && !this.isProcessAlive(entry.ownerPid)) {
+        if (
+          options.expectedLastSeq !== undefined &&
+          entry.record.lastSeq !== options.expectedLastSeq
+        ) {
+          throw new Error(
+            `Session "${id}" changed in another process (expected seq ${options.expectedLastSeq}, found ${entry.record.lastSeq}). Reload the session before continuing.`,
+          );
+        }
         const recoveryAt = nowIso();
         const recoverySeq = entry.record.lastSeq + 1;
         entry.record.lastSeq = recoverySeq;
@@ -1000,6 +1051,13 @@ export class InMemorySessionStore implements SessionStore {
           `Session "${id}" is already running${entry.ownerPid !== null ? ` in process ${entry.ownerPid}` : ""}. Cancel or wait for it to finish.`,
         );
       }
+    } else if (
+      options.expectedLastSeq !== undefined &&
+      entry.record.lastSeq !== options.expectedLastSeq
+    ) {
+      throw new Error(
+        `Session "${id}" changed in another process (expected seq ${options.expectedLastSeq}, found ${entry.record.lastSeq}). Reload the session before continuing.`,
+      );
     }
 
     const timestamp = nowIso();
@@ -1033,11 +1091,25 @@ export class InMemorySessionStore implements SessionStore {
     id: string,
     patch: SessionCheckpointPatch,
     event?: CheckpointSessionEventPayload,
+    options?: CommitCheckpointOptions,
   ): CommitResult {
     const entry = this.sessions.get(id);
     const list = this.events.get(id);
     if (!entry || !list) {
       throw new Error(`Session "${id}" not found.`);
+    }
+    if (options?.requireIdle && entry.record.status === "running") {
+      throw new Error(
+        `Session "${id}" is currently running${entry.ownerPid !== null ? ` in process ${entry.ownerPid}` : ""}. Wait for it to finish before modifying it.`,
+      );
+    }
+    if (
+      options?.expectedLastSeq !== undefined &&
+      entry.record.lastSeq !== options.expectedLastSeq
+    ) {
+      throw new Error(
+        `Session "${id}" changed in another process (expected seq ${options.expectedLastSeq}, found ${entry.record.lastSeq}). Reload the session before continuing.`,
+      );
     }
     if (patch.title !== undefined) entry.record.title = patch.title;
     if (patch.providerId !== undefined) entry.record.providerId = patch.providerId;
