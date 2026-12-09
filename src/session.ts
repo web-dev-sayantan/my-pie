@@ -140,7 +140,12 @@ export class AgentSession {
   private readonly turnTimeoutMs?: number;
   private readonly compactThreshold: number;
   private readonly modelCatalog?: ModelCatalog;
-  private readonly subscribers = new Set<SessionEventListener>();
+  private readonly subscribers = new Map<
+    symbol,
+    { listener: SessionEventListener; lastDeliveredSeq: number }
+  >();
+  private readonly pendingEvents: SessionEvent[] = [];
+  private isDispatching = false;
 
   private provider: LLMProvider;
   private model: string;
@@ -155,7 +160,8 @@ export class AgentSession {
   private readonly contextTracker: ContextTracker;
   private activeTurnController: AbortController | null = null;
   private activeRunToken: symbol | null = null;
-  private activeRunPromise: Promise<unknown> | null = null;
+  private activeRunPromise: Promise<void> | null = null;
+  private activeRunResolve: (() => void) | null = null;
   private closing = false;
 
   constructor(
@@ -268,6 +274,7 @@ export class AgentSession {
   }
 
   getEvents(options?: { afterSeq?: number; limit?: number }): StoredSessionEvent[] {
+    this.assertNotClosing();
     return this.store.getEvents(this.id, options);
   }
 
@@ -283,18 +290,28 @@ export class AgentSession {
     listener: SessionEventListener,
     options?: { afterSeq?: number },
   ): () => void {
+    this.assertNotClosing();
+    let lastDeliveredSeq = this.lastSeq;
     if (options?.afterSeq !== undefined) {
-      const backlog = this.store.getEvents(this.id, {
-        afterSeq: options.afterSeq,
-      });
-      for (const event of backlog) {
-        this.deliver(listener, event);
+      let cursor =
+        Number.isFinite(options.afterSeq) && options.afterSeq >= 0
+          ? Math.floor(options.afterSeq)
+          : 0;
+      while (true) {
+        const backlog = this.store.getEvents(this.id, { afterSeq: cursor });
+        if (backlog.length === 0) break;
+        for (const event of backlog) {
+          cursor = event.seq;
+          this.deliver(listener, event);
+        }
       }
+      lastDeliveredSeq = Math.min(cursor, this.lastSeq);
     }
 
-    this.subscribers.add(listener);
+    const token = Symbol("subscription");
+    this.subscribers.set(token, { listener, lastDeliveredSeq });
     return () => {
-      this.subscribers.delete(listener);
+      this.subscribers.delete(token);
     };
   }
 
@@ -307,9 +324,9 @@ export class AgentSession {
 
   /** Wait for any active turn or compaction to finish committing or rolling back. */
   async waitForIdle(): Promise<void> {
-    const pending = this.activeRunPromise;
-    if (!pending) return;
-    await pending.catch(() => undefined);
+    while (this.activeRunPromise) {
+      await this.activeRunPromise.catch(() => undefined);
+    }
   }
 
   /** Prevent new runs from starting and cancel any active run during shutdown. */
@@ -561,33 +578,18 @@ export class AgentSession {
     }
   }
 
-  compact(options: {
+  async compact(options: {
     forceSummarize?: boolean;
     focus?: string;
     keepRecentToolMessages?: number;
   } = {}): Promise<CompactionResult> {
-    const runToken = Symbol("compact");
-    const promise = this.executeCompact(runToken, options);
-    if (this.activeRunToken === runToken) {
-      this.activeRunPromise = promise;
-    }
-    return promise;
-  }
-
-  private async executeCompact(
-    runToken: symbol,
-    options: {
-      forceSummarize?: boolean;
-      focus?: string;
-      keepRecentToolMessages?: number;
-    },
-  ): Promise<CompactionResult> {
     this.assertNotClosing();
     this.assertIdle();
     if (this.modelCatalog) {
       assertAllowedSelection(this.modelCatalog, this.provider.id, this.model);
     }
 
+    const runToken = Symbol("compact");
     const controller = new AbortController();
     const preMessages = structuredClone(this.messages);
     const preTrackerState = this.contextTracker.snapshotState();
@@ -599,9 +601,7 @@ export class AgentSession {
         expectedLastSeq: this.lastSeq,
       });
       runClaimed = true;
-      this.activeTurnController = controller;
-      this.activeRunToken = runToken;
-      this.status = "running";
+      this.activateRun(runToken, controller);
       this.syncRecordMeta(startRecord);
 
       const result = await compactMessages({
@@ -644,30 +644,30 @@ export class AgentSession {
             },
           );
         this.status = "idle";
-        this.clearActiveRun(runToken, controller);
         this.syncRecordMeta(doneRecord);
+        this.clearActiveRun(runToken, controller);
         if (compactionEvent) this.emitEvent(compactionEvent);
       } else {
         const { record: doneRecord } = this.store.commitCheckpoint(this.id, {
           status: "idle",
         });
         this.status = "idle";
-        this.clearActiveRun(runToken, controller);
         this.syncRecordMeta(doneRecord);
+        this.clearActiveRun(runToken, controller);
       }
 
       return result;
     } catch (err) {
       this.messages.splice(0, this.messages.length, ...preMessages);
       this.contextTracker.restoreState(preTrackerState);
-      this.status = "idle";
-      this.clearActiveRun(runToken, controller);
       if (runClaimed) {
         const { record: rollbackRecord } = this.store.commitCheckpoint(
           this.id,
           { status: "idle" },
         );
+        this.status = "idle";
         this.syncRecordMeta(rollbackRecord);
+        this.clearActiveRun(runToken, controller);
       }
       throw err;
     } finally {
@@ -684,19 +684,7 @@ export class AgentSession {
    * - Durable event log: every committed event is persisted with a monotonic
    *   `seq`; `text_delta` streams ephemerally (`seq: null`) to live subscribers.
    */
-  sendMessage(content: string): Promise<TurnOutcome> {
-    const runToken = Symbol("turn");
-    const promise = this.executeTurn(runToken, content);
-    if (this.activeRunToken === runToken) {
-      this.activeRunPromise = promise;
-    }
-    return promise;
-  }
-
-  private async executeTurn(
-    runToken: symbol,
-    content: string,
-  ): Promise<TurnOutcome> {
+  async sendMessage(content: string): Promise<TurnOutcome> {
     this.assertNotClosing();
     this.assertIdle();
     const userText = content.trim();
@@ -707,6 +695,7 @@ export class AgentSession {
       assertAllowedSelection(this.modelCatalog, this.provider.id, this.model);
     }
 
+    const runToken = Symbol("turn");
     const turnId = generateId("turn");
     const preTurnMessages = structuredClone(this.messages);
     const preTurnTrackerState = this.contextTracker.snapshotState();
@@ -733,9 +722,7 @@ export class AgentSession {
         },
       );
       runClaimed = true;
-      this.activeTurnController = controller;
-      this.activeRunToken = runToken;
-      this.status = "running";
+      this.activateRun(runToken, controller);
 
       if (this.title === DEFAULT_SESSION_TITLE) {
         autoDerivedTitle = deriveTitleFromPrompt(userText);
@@ -745,6 +732,13 @@ export class AgentSession {
 
       this.syncRecordMeta(startRecord);
       if (userMsgEvent) this.emitEvent(userMsgEvent);
+
+      if (controller.signal.aborted) {
+        throw (
+          controller.signal.reason ??
+          new DOMException("Turn cancelled by user", "AbortError")
+        );
+      }
 
       for await (const event of runAgentLoop({
         provider: this.provider,
@@ -760,6 +754,13 @@ export class AgentSession {
         cwd: this.cwd,
         sessionId: this.id,
       })) {
+        if (controller.signal.aborted) {
+          throw (
+            controller.signal.reason ??
+            new DOMException("Turn cancelled by user", "AbortError")
+          );
+        }
+
         if (event.type === "text_delta") {
           this.emitEphemeral({
             type: "text_delta",
@@ -780,6 +781,12 @@ export class AgentSession {
               turnId,
               message: structuredClone(lastMsg),
             });
+            if (controller.signal.aborted) {
+              throw (
+                controller.signal.reason ??
+                new DOMException("Turn cancelled by user", "AbortError")
+              );
+            }
           }
           this.persistAndEmit({
             type: "turn_end",
@@ -818,8 +825,8 @@ export class AgentSession {
         );
 
       this.status = "idle";
-      this.clearActiveRun(runToken, controller);
       this.syncRecordMeta(doneRecord);
+      this.clearActiveRun(runToken, controller);
       if (completedEvent) this.emitEvent(completedEvent);
       return { ok: true, turnId };
     } catch (err) {
@@ -829,8 +836,6 @@ export class AgentSession {
       if (autoDerivedTitle !== null && this.title === autoDerivedTitle) {
         this.title = preTurnTitle;
       }
-      this.status = "idle";
-      this.clearActiveRun(runToken, controller);
 
       if (!runClaimed) {
         throw err;
@@ -865,7 +870,9 @@ export class AgentSession {
           },
         );
 
+      this.status = "idle";
       this.syncRecordMeta(rollbackRecord);
+      this.clearActiveRun(runToken, controller);
       if (failedEvent) this.emitEvent(failedEvent);
 
       return {
@@ -880,13 +887,28 @@ export class AgentSession {
     }
   }
 
+  private activateRun(runToken: symbol, controller: AbortController): void {
+    let resolveRun!: () => void;
+    const settled = new Promise<void>((resolve) => {
+      resolveRun = resolve;
+    });
+    this.activeTurnController = controller;
+    this.activeRunToken = runToken;
+    this.activeRunPromise = settled;
+    this.activeRunResolve = resolveRun;
+    this.status = "running";
+  }
+
   private clearActiveRun(runToken: symbol, controller: AbortController): void {
     if (this.activeTurnController === controller) {
       this.activeTurnController = null;
     }
     if (this.activeRunToken === runToken) {
+      const resolve = this.activeRunResolve;
       this.activeRunToken = null;
       this.activeRunPromise = null;
+      this.activeRunResolve = null;
+      resolve?.();
     }
   }
 
@@ -932,8 +954,31 @@ export class AgentSession {
   }
 
   private emitEvent(event: SessionEvent): void {
-    for (const listener of this.subscribers) {
-      this.deliver(listener, event);
+    this.pendingEvents.push(event);
+    if (this.isDispatching) return;
+
+    this.isDispatching = true;
+    try {
+      while (this.pendingEvents.length > 0) {
+        const next = this.pendingEvents.shift()!;
+        const snapshot = [...this.subscribers.keys()];
+        for (const token of snapshot) {
+          const entry = this.subscribers.get(token);
+          if (!entry) {
+            continue;
+          }
+          if (next.seq !== null) {
+            if (next.seq <= entry.lastDeliveredSeq) {
+              continue;
+            }
+            entry.lastDeliveredSeq = next.seq;
+          }
+          this.deliver(entry.listener, next);
+        }
+      }
+    } finally {
+      this.pendingEvents.length = 0;
+      this.isDispatching = false;
     }
   }
 
@@ -1004,6 +1049,9 @@ export class SessionManager {
   private readonly defaultContextWindowOverride?: number;
   private readonly modelCatalog?: ModelCatalog;
   private readonly liveSessions = new Map<string, AgentSession>();
+  private closing = false;
+  private storeClosed = false;
+  private closePromise: Promise<void> | null = null;
 
   constructor(options: SessionManagerOptions) {
     this.store = options.store;
@@ -1024,6 +1072,7 @@ export class SessionManager {
   }
 
   createSession(options: CreateSessionOptions): AgentSession {
+    this.assertNotClosing();
     const provider =
       options.provider ??
       (options.providerId
@@ -1083,6 +1132,7 @@ export class SessionManager {
    * Throws if a prefix matches multiple sessions ambiguously.
    */
   resolveSessionId(idOrPrefix: string): string | null {
+    this.assertNotClosing();
     const query = idOrPrefix.trim();
     if (!query) return null;
 
@@ -1121,6 +1171,7 @@ export class SessionManager {
     idOrPrefix: string,
     options?: { reload?: boolean },
   ): AgentSession | null {
+    this.assertNotClosing();
     const resolvedId = this.resolveSessionId(idOrPrefix);
     if (!resolvedId) return null;
 
@@ -1136,7 +1187,10 @@ export class SessionManager {
 
     const persisted = this.store.getSession(resolvedId);
     if (!persisted) {
-      this.liveSessions.delete(resolvedId);
+      if (cached) {
+        cached.beginClose();
+        this.liveSessions.delete(resolvedId);
+      }
       return null;
     }
 
@@ -1149,14 +1203,19 @@ export class SessionManager {
 
     const session = this.instantiateSession(persisted, provider);
     this.liveSessions.set(resolvedId, session);
+    if (cached && cached !== session) {
+      cached.beginClose();
+    }
     return session;
   }
 
   listSessions(options?: { cwd?: string; limit?: number }): SessionRecord[] {
+    this.assertNotClosing();
     return this.store.listSessions(options);
   }
 
   deleteSession(idOrPrefix: string): boolean {
+    this.assertNotClosing();
     const resolvedId = this.resolveSessionId(idOrPrefix);
     if (!resolvedId) return false;
 
@@ -1166,41 +1225,65 @@ export class SessionManager {
         `Cannot delete running session "${resolvedId}". Cancel it first.`,
       );
     }
-    const persisted = this.store.getSession(resolvedId);
-    if (persisted?.record.status === "running") {
-      throw new Error(
-        `Cannot delete running session "${resolvedId}". Cancel or wait for it to finish.`,
-      );
-    }
 
-    this.liveSessions.delete(resolvedId);
-    return this.store.deleteSession(resolvedId);
+    const deleted = this.store.deleteSession(resolvedId);
+    if (cached) {
+      cached.beginClose();
+      this.liveSessions.delete(resolvedId);
+    }
+    return deleted;
   }
 
-  async close(options: { timeoutMs?: number } = {}): Promise<void> {
+  close(options: { timeoutMs?: number } = {}): Promise<void> {
+    if (this.closePromise) {
+      return this.closePromise;
+    }
+
+    this.closing = true;
     const timeoutMs = options.timeoutMs ?? 5_000;
     const sessions = [...this.liveSessions.values()];
+
+    this.closePromise = (async () => {
+      // Yield one microtask so `this.closePromise` is assigned before
+      // synchronous `beginClose()` abort listeners can re-enter `close()`.
+      await Promise.resolve();
+      try {
+        const waitAll = Promise.allSettled(
+          sessions.map((s) => s.waitForIdle()),
+        );
+        if (timeoutMs > 0) {
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          await Promise.race([
+            waitAll,
+            new Promise<void>((resolve) => {
+              timer = setTimeout(resolve, timeoutMs);
+              timer.unref?.();
+            }),
+          ]);
+          if (timer) clearTimeout(timer);
+        } else {
+          await waitAll;
+        }
+      } finally {
+        this.liveSessions.clear();
+        if (!this.storeClosed) {
+          this.storeClosed = true;
+          this.store.close();
+        }
+      }
+    })();
+
     for (const session of sessions) {
       session.beginClose();
     }
 
-    const waitAll = Promise.allSettled(sessions.map((s) => s.waitForIdle()));
-    if (timeoutMs > 0) {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      await Promise.race([
-        waitAll,
-        new Promise<void>((resolve) => {
-          timer = setTimeout(resolve, timeoutMs);
-          timer.unref?.();
-        }),
-      ]);
-      if (timer) clearTimeout(timer);
-    } else {
-      await waitAll;
-    }
+    return this.closePromise;
+  }
 
-    this.liveSessions.clear();
-    this.store.close();
+  private assertNotClosing(): void {
+    if (this.closing) {
+      throw new Error("SessionManager is closing or closed.");
+    }
   }
 
   private instantiateSession(

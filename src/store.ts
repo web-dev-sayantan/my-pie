@@ -239,6 +239,10 @@ export interface SessionStore {
     options?: { afterSeq?: number; limit?: number },
   ): StoredSessionEvent[];
   recoverInterruptedSessions(): number;
+  /**
+   * Atomically delete an idle session and its event log.
+   * Rejects if the session is currently `running`.
+   */
   deleteSession(id: string): boolean;
   close(): void;
 }
@@ -925,8 +929,32 @@ export class SqliteSessionStore implements SessionStore {
   }
 
   deleteSession(id: string): boolean {
-    const result = this.db.prepare("DELETE FROM sessions WHERE id = ?").run(id);
-    return Number(result.changes) > 0;
+    return this.inTransaction(() => {
+      const existing = this.db
+        .prepare("SELECT status, owner_pid FROM sessions WHERE id = ?")
+        .get(id) as
+        | { status: SessionStatus; owner_pid: number | null }
+        | undefined;
+
+      if (!existing) {
+        return false;
+      }
+
+      if (existing.status === "running") {
+        const ownerPid =
+          existing.owner_pid === null ? null : Number(existing.owner_pid);
+        if (ownerPid === null || this.isProcessAlive(ownerPid)) {
+          throw new Error(
+            `Cannot delete running session "${id}"${ownerPid !== null ? ` (running in process ${ownerPid})` : ""}. Cancel or wait for it to finish.`,
+          );
+        }
+      }
+
+      const result = this.db
+        .prepare("DELETE FROM sessions WHERE id = ?")
+        .run(id);
+      return Number(result.changes) > 0;
+    });
   }
 
   close(): void {
@@ -1219,6 +1247,15 @@ export class InMemorySessionStore implements SessionStore {
   }
 
   deleteSession(id: string): boolean {
+    const entry = this.sessions.get(id);
+    if (!entry) return false;
+    if (entry.record.status === "running") {
+      if (entry.ownerPid === null || this.isProcessAlive(entry.ownerPid)) {
+        throw new Error(
+          `Cannot delete running session "${id}"${entry.ownerPid !== null ? ` (running in process ${entry.ownerPid})` : ""}. Cancel or wait for it to finish.`,
+        );
+      }
+    }
     this.events.delete(id);
     return this.sessions.delete(id);
   }
