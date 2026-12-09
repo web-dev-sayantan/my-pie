@@ -50,6 +50,12 @@ Because the engine only emits events:
 | `src/index.ts` | Thin terminal REPL subscribing to session events and forwarding commands |
 | `src/verify.ts` | Offline verification and adversarial regression suite |
 
+Run `pnpm check` to type-check and run all verification cases. The cases use Node's built-in test runner, so you can rerun a case by name from the project root.
+
+```bash
+node --import tsx --test-name-pattern='SQLite rolls back' src/verify.ts
+```
+
 ## Harness Layers (Built in Later Steps)
 
 Keeping `src/loop.ts` focused strictly on the core loop lets higher layers compose cleanly around it:

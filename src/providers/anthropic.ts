@@ -200,6 +200,7 @@ export function createAnthropicProvider(
       });
 
       for await (const event of stream) {
+        request.signal?.throwIfAborted();
         if (
           event.type === "content_block_delta" &&
           event.delta.type === "text_delta"
@@ -209,6 +210,7 @@ export function createAnthropicProvider(
       }
 
       const response = await stream.finalMessage();
+      request.signal?.throwIfAborted();
 
       let text = "";
       const toolCalls: ToolCall[] = [];

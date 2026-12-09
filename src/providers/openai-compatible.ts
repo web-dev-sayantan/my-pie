@@ -331,6 +331,9 @@ export function createOpenAICompatibleProvider(
         }
       }
 
+      // The SDK may end iteration normally when the request is cancelled.
+      request.signal?.throwIfAborted();
+
       const toolCalls: ToolCall[] = [...toolCallAccumulator.entries()]
         .sort(([a], [b]) => a - b)
         .map(([idx, acc]) => ({
