@@ -8,6 +8,7 @@ import type {
   Message,
   StopReason,
   TokenUsage,
+  ToolAttachmentSummary,
 } from "./types.js";
 
 export type SessionStatus = "idle" | "running" | "error";
@@ -65,6 +66,7 @@ export type MidTurnSessionEventPayload =
       name: string;
       output: string;
       isError: boolean;
+      attachments?: ToolAttachmentSummary[];
     }
   | {
       type: "compaction";

@@ -7,6 +7,7 @@ import type {
   ProviderStreamEvent,
   StopReason,
   ToolCall,
+  ToolOutput,
 } from "../types.js";
 
 export type AnthropicStreamParams = Parameters<Anthropic["messages"]["stream"]>[0];
@@ -24,6 +25,31 @@ function mapStopReason(reason: Anthropic.Message["stop_reason"]): StopReason {
     default:
       return "other";
   }
+}
+
+function toAnthropicToolResultContent(
+  output: ToolOutput,
+): Anthropic.ToolResultBlockParam["content"] {
+  if (typeof output === "string") {
+    return output;
+  }
+
+  const blocks: Array<Anthropic.TextBlockParam | Anthropic.ImageBlockParam> =
+    output.map((block) => {
+      if (block.type === "text") {
+        return { type: "text", text: block.text };
+      }
+      return {
+        type: "image",
+        source: {
+          type: "base64",
+          media_type: block.mediaType,
+          data: block.data,
+        },
+      };
+    });
+
+  return blocks.length > 0 ? blocks : "";
 }
 
 /**
@@ -99,7 +125,7 @@ export function buildAnthropicRequest(
       (result) => ({
         type: "tool_result",
         tool_use_id: result.toolCallId,
-        content: result.output,
+        content: toAnthropicToolResultContent(result.output),
         is_error: result.isError,
       }),
     );

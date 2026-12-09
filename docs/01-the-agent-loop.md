@@ -40,18 +40,22 @@ Because the engine only emits events:
 
 | File | Responsibility |
 | --- | --- |
-| `src/types.ts` | Core contracts: canonical `Message`, `ToolDefinition`, `LLMProvider`, `LoopEvent` |
-| `src/tools.ts` | Eager core coding tools (`list_files`, `read_file`, `grep`, `write_file`, `edit_file`) and deferred git tools |
-| `src/tool-registry.ts` | Hybrid `ToolRegistry` exposing eager tools + `tool_search`/`tool_call` (see `03-hybrid-tool-loading.md`) |
+| `src/types.ts` | Core contracts: canonical `Message`, multimodal `ToolOutput`/`ToolContentBlock`, `ToolDefinition`, `LLMProvider`, `LoopEvent` |
+| `src/tools.ts` | Minimal 5-tool coding core (`read_file`, `write_file`, `edit_file`, `grep`, `bash`) — see `06-minimal-tools-and-multimodal.md` |
+| `src/tool-registry.ts` | Hybrid `ToolRegistry` exposing eager core tools + optional `tool_search`/`tool_call` for deferred MCP/external tools (see `03-hybrid-tool-loading.md`) |
 | `src/loop.ts` | The provider-agnostic `while` loop driving `LLMProvider.streamTurn()` |
+| `src/context.ts` | Live context tracking and two-stage compaction (see `04-context-and-compaction.md`) |
+| `src/session.ts` & `src/store.ts` | Headless `AgentSession`/`SessionManager` and hybrid SQLite persistence (see `05-sessions-and-persistence.md`) |
 | `src/providers/` | Wire-protocol adapters (`anthropic.ts`, `openai-compatible.ts`) and `registry.ts` (see `02-providers-and-caching.md`) |
-| `src/index.ts` | Thin terminal REPL that feeds user prompts into the loop and renders events |
-| `src/verify.ts` | Offline verification script testing the loop, adapters, and prompt caching |
+| `src/index.ts` | Thin terminal REPL subscribing to session events and forwarding commands |
+| `src/verify.ts` | Offline verification and adversarial regression suite |
 
-## What Comes Next (Intentionally Omitted Here)
+## Harness Layers (Built in Later Steps)
 
-To keep step 1 focused strictly on the loop itself, we left out later harness layers:
-- Write/edit & shell execution tools
-- Permission / approval gates before destructive tool calls
-- Context window tracking & compaction
-- Persistent sessions and subagents
+Keeping `src/loop.ts` focused strictly on the core loop lets higher layers compose cleanly around it:
+- Pluggable providers & prompt caching (`02-providers-and-caching.md`)
+- Hybrid deferred tool loading (`03-hybrid-tool-loading.md`)
+- Context window tracking & two-stage compaction (`04-context-and-compaction.md`)
+- Headless sessions, parallel threads & SQLite persistence (`05-sessions-and-persistence.md`)
+- Minimal 5-tool core (`bash` + multimodal `read_file`) (`06-minimal-tools-and-multimodal.md`)
+- Upcoming: local HTTP + SSE daemon, permission/approval gates, and MCP/Code Mode integration

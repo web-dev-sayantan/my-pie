@@ -1,11 +1,14 @@
 import { stripVTControlCharacters } from "node:util";
 import chalk from "chalk";
+import { createMarkdownStreamer, render } from "markdansi";
 import type { ContextBreakdown } from "../context.js";
 import type { SessionRecord } from "../store.js";
 import type { ContextSnapshot, LoopEvent, TokenUsage } from "../types.js";
 import type { BannerInfo, Renderer } from "./renderer.js";
 
 export interface WritableOutput {
+  readonly isTTY?: boolean;
+  readonly columns?: number;
   write(chunk: string): unknown;
 }
 
@@ -122,6 +125,17 @@ export function createChalkRenderer(
   const err = options.err ?? process.stderr;
   const maxToolPreviewLines = options.maxToolPreviewLines ?? 3;
   const maxToolPreviewLineChars = options.maxToolPreviewLineChars ?? 140;
+  const markdown = out.isTTY
+    ? createMarkdownStreamer({
+        render: (source) => render(stripVTControlCharacters(source), {
+          width: out.columns ?? 80,
+          color: chalk.level > 0,
+          hyperlinks: false,
+          codeBox: false,
+          codeWrap: false,
+        }),
+      })
+    : undefined;
 
   let streamedTextInIteration = false;
 
@@ -129,11 +143,17 @@ export function createChalkRenderer(
     stream.write(`${line}\n`);
   };
 
-  /** Ensure any in-progress streamed text line is closed before other output starts. */
+  /** Finish assistant output before printing a tool, status, or prompt. */
   const flushStreamLine = () => {
     if (streamedTextInIteration) {
-      writeLine(out);
       streamedTextInIteration = false;
+      if (markdown) {
+        const tail = markdown.finish();
+        markdown.reset();
+        if (tail) out.write(tail);
+      } else {
+        writeLine(out);
+      }
     }
   };
 
@@ -181,11 +201,13 @@ export function createChalkRenderer(
           break;
 
         case "text_delta":
+          if (!event.text) break;
           if (!streamedTextInIteration) {
-            out.write(`\n${chalk.bold.green("assistant")} ${chalk.dim("›")} `);
+            out.write(`\n${chalk.bold.green("assistant")} ${chalk.dim("›")}${markdown ? "\n" : " "}`);
             streamedTextInIteration = true;
           }
-          out.write(event.text);
+          const text = markdown ? markdown.push(event.text) : event.text;
+          if (text) out.write(text);
           break;
 
         case "tool_start": {
