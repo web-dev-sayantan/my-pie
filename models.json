@@ -1,0 +1,53 @@
+{
+  "default": {
+    "provider": "omlx",
+    "model": "Qwen3.6-35B-A3B-4bit"
+  },
+  "providers": {
+    "anthropic": {
+      "enabled": true,
+      "models": [
+        {
+          "id": "claude-haiku-5-5",
+          "label": "Haiku 5.5",
+          "contextWindow": 200000
+        },
+        {
+          "id": "claude-sonnet-5-5",
+          "label": "Sonnet 5.5",
+          "contextWindow": 200000
+        }
+      ]
+    },
+    "openrouter": {
+      "enabled": true,
+      "models": [
+        {
+          "id": "deepseek/deepseek-v4.1-flash-1017",
+          "label": "DeepSeek V4.1 Flash",
+          "contextWindow": 128000
+        },
+        {
+          "id": "z-ai/glm-5.3-flash",
+          "label": "GLM 5.3 Flash",
+          "contextWindow": 128000
+        }
+      ]
+    },
+    "omlx": {
+      "enabled": true,
+      "models": [
+        {
+          "id": "Qwen3.6-35B-A3B-4bit",
+          "label": "Qwen 3.6 (35B 4-bit)",
+          "contextWindow": 32768
+        },
+        {
+          "id": "Qwen3.8-27B-4bit",
+          "label": "Qwen 3.8 (27B 4-bit)",
+          "contextWindow": 32768
+        }
+      ]
+    }
+  }
+}

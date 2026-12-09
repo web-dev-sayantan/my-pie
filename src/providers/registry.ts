@@ -96,7 +96,7 @@ export const PROVIDER_PRESETS: Record<ProviderId, ProviderPreset> = {
 };
 
 export function isProviderId(value: string): value is ProviderId {
-  return value in PROVIDER_PRESETS;
+  return Object.hasOwn(PROVIDER_PRESETS, value);
 }
 
 export function createProviderById(
