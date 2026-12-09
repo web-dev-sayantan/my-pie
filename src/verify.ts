@@ -3206,9 +3206,18 @@ async function verifyCatalogEnforcementAndConcurrencyGuards() {
       resolveProvider: (id) => (id === "openrouter" ? openrouterFast : omlxFast),
       createTools: () => ({ tools: [], deferredHint: "" }),
     });
+    const storeC = new SqliteSessionStore(dbPath);
+    const mgrC = new SessionManager({
+      store: storeC,
+      modelCatalog: catalog,
+      resolveProvider: (id) => (id === "openrouter" ? openrouterFast : omlxFast),
+      createTools: () => ({ tools: [], deferredHint: "" }),
+    });
     const sessionB = mgrB.getSession(sessionA.id);
-    assert.ok(sessionB);
+    const sessionC = mgrC.getSession(sessionA.id);
+    assert.ok(sessionB && sessionC);
     assert.equal(sessionB.getRecord().lastSeq, baseSeq);
+    assert.equal(sessionC.getRecord().lastSeq, baseSeq);
 
     // Start live turn on Connection A
     const activeTurnA = sessionA.sendMessage("live turn");
@@ -3235,13 +3244,20 @@ async function verifyCatalogEnforcementAndConcurrencyGuards() {
     );
 
     // Reloading from a DIFFERENT manager while sessionA is running caches a snapshot
-    // with `isRunning === true` and `hasActiveRun === false`. It must NOT permanently
-    // lock out future reloads once sessionA finishes!
+    // with `isRunning === true` and `hasActiveRun === false`, and retires the displaced handle.
     const runningSnapshotB = mgrB.getSession(sessionA.id, { reload: true });
     assert.ok(runningSnapshotB);
     assert.equal(runningSnapshotB.isRunning, true);
     assert.equal(runningSnapshotB.hasActiveRun, false);
     assert.equal(runningSnapshotB.cancel(), false);
+    assert.throws(
+      () => sessionB.setTitle("Displaced handle rename"),
+      /is closing/,
+    );
+    await assert.rejects(
+      () => sessionB.sendMessage("displaced handle prompt"),
+      /is closing/,
+    );
     await assert.rejects(
       () => runningSnapshotB.sendMessage("blocked while other process runs"),
       /already running/,
@@ -3251,30 +3267,31 @@ async function verifyCatalogEnforcementAndConcurrencyGuards() {
       /Cannot delete running session/,
     );
 
-    // Finish turn A -> DB advances last_seq past B's stale snapshot and returns to idle
+    // Finish turn A -> DB advances last_seq past C's stale un-reloaded snapshot and returns to idle
     releaseSlow();
     const turnARes = await activeTurnA;
     assert.equal(turnARes.ok, true);
     assert.ok(sessionA.getRecord().lastSeq > baseSeq);
 
-    // Now B is stale: setTitle, setModel, and sendMessage must ALL reject with stale-checkpoint error
-    // (setTitle must NOT bypass expectedLastSeq and silently re-sync B's lastSeq)
-    const staleSeqB = sessionB.getRecord().lastSeq;
+    // Now C is stale: setTitle, setModel, and sendMessage must ALL reject with stale-checkpoint error
+    // (setTitle must NOT bypass expectedLastSeq and silently re-sync C's lastSeq)
+    const staleSeqC = sessionC.getRecord().lastSeq;
     assert.throws(
-      () => sessionB.setTitle("Stale rename attempt"),
+      () => sessionC.setTitle("Stale rename attempt"),
       /changed in another process/,
     );
-    assert.equal(sessionB.getRecord().lastSeq, staleSeqB);
+    assert.equal(sessionC.getRecord().lastSeq, staleSeqC);
     assert.throws(
-      () => sessionB.setModel("Qwen3.8-27B-4bit"),
+      () => sessionC.setModel("Qwen3.8-27B-4bit"),
       /changed in another process/,
     );
-    assert.equal(sessionB.getRecord().model, "Qwen3.6-35B-A3B-4bit");
+    assert.equal(sessionC.getRecord().model, "Qwen3.6-35B-A3B-4bit");
     await assert.rejects(
-      () => sessionB.sendMessage("stale prompt"),
+      () => sessionC.sendMessage("stale prompt"),
       /changed in another process/,
     );
-    assert.equal(sessionB.isRunning, false);
+    assert.equal(sessionC.isRunning, false);
+    await mgrC.close();
 
     // Explicit reload on mgrB (whose cache currently holds `runningSnapshotB` with stale `isRunning === true`)
     // MUST succeed now that sessionA is idle in SQLite!
@@ -4090,6 +4107,651 @@ async function verifyInteractivePickerAndRenderer() {
   console.log("PASS: interactive picker state machine, TerminalController TTY handoff & renderer updates");
 }
 
+async function verifySessionEventOrderingDeleteAndShutdownBehavior() {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "my-pie-behavior-"));
+
+  try {
+    const fastEchoProvider: LLMProvider = {
+      id: "echo",
+      async *streamTurn(req) {
+        req.signal?.throwIfAborted();
+        const lastUser = [...req.messages]
+          .reverse()
+          .find((m) => m.role === "user");
+        const reply = `echo:${typeof lastUser?.content === "string" ? lastUser.content : "msg"}`;
+        yield { type: "text_delta", text: reply };
+        yield {
+          type: "response_complete",
+          assistantMessage: { role: "assistant", text: reply, toolCalls: [] },
+          stopReason: "end_turn",
+          usage: {
+            inputTokens: 10,
+            outputTokens: 5,
+            promptTokens: 10,
+            cacheReadTokens: 0,
+            cacheWriteTokens: 0,
+          },
+        };
+      },
+    };
+
+    // 1. Multi-subscriber ordered delivery: automation subscriber chains Turn 2 from
+    //    Turn 1's `turn_completed` while a passive SSE/UI subscriber records every event.
+    //    Both subscribers must see strictly ascending seqs with Turn 1 `turn_completed`
+    //    delivered BEFORE Turn 2 `user_message`, plus live ephemeral text_deltas in order.
+    const orderMgr = new SessionManager({
+      store: new InMemorySessionStore(),
+      resolveProvider: () => fastEchoProvider,
+      createTools: () => ({ tools: [], deferredHint: "" }),
+    });
+    const orderSession = orderMgr.createSession({
+      provider: fastEchoProvider,
+      model: "echo-1",
+      cwd: tmpDir,
+    });
+
+    const autoSeen: Array<{ seq: number | null; type: string }> = [];
+    const uiSeen: Array<{ seq: number | null; type: string }> = [];
+    const unsubSiblingSeen: number[] = [];
+    let chainedPromise: Promise<unknown> | null = null;
+    let unsubSibling: (() => void) | null = null;
+
+    orderSession.subscribe((e) => {
+      autoSeen.push({ seq: e.seq, type: e.type });
+      if (e.type === "turn_completed" && !chainedPromise) {
+        orderSession.setTitle("Chained after turn 1");
+        chainedPromise = orderSession.sendMessage("follow-up prompt");
+      }
+      if (e.type === "user_message" && unsubSibling) {
+        // Unsubscribing a sibling during dispatch must stop further delivery immediately
+        unsubSibling();
+        unsubSibling = null;
+      }
+    });
+    orderSession.subscribe((e) => {
+      uiSeen.push({ seq: e.seq, type: e.type });
+    });
+    unsubSibling = orderSession.subscribe((e) => {
+      if (e.seq !== null) unsubSiblingSeen.push(e.seq);
+    });
+
+    const t1 = await orderSession.sendMessage("first prompt");
+    assert.equal(t1.ok, true);
+    assert.ok(chainedPromise, "Automation listener should chain follow-up turn");
+    await chainedPromise;
+
+    const storedEvents = orderSession.getEvents();
+    const expectedSeqs = storedEvents.map((e) => e.seq);
+    const autoPersistedSeqs = autoSeen
+      .filter((e) => e.seq !== null)
+      .map((e) => e.seq);
+    const uiPersistedSeqs = uiSeen
+      .filter((e) => e.seq !== null)
+      .map((e) => e.seq);
+
+    assert.deepEqual(
+      autoPersistedSeqs,
+      expectedSeqs,
+      "Automation subscriber must observe persisted events in exact stored seq order",
+    );
+    assert.deepEqual(
+      uiPersistedSeqs,
+      expectedSeqs,
+      "Passive UI/SSE subscriber must observe persisted events in exact stored seq order (no inversion)",
+    );
+
+    const uiCompletedIdx = uiSeen.findIndex((e) => e.type === "turn_completed");
+    const uiUpdatedIdx = uiSeen.findIndex((e) => e.type === "session_updated");
+    const uiSecondUserIdx = uiSeen.findIndex(
+      (e, idx) => idx > uiCompletedIdx && e.type === "user_message",
+    );
+    assert.ok(
+      uiCompletedIdx >= 0 &&
+        uiUpdatedIdx > uiCompletedIdx &&
+        uiSecondUserIdx > uiUpdatedIdx,
+      "Passive subscriber must see turn 1 completion -> title update -> turn 2 user_message in strict order",
+    );
+    assert.equal(
+      uiSeen.filter((e) => e.type === "text_delta").length,
+      2,
+      "Ephemeral text_delta events must still stream to live subscribers",
+    );
+    assert.deepEqual(
+      unsubSiblingSeen,
+      [],
+      "Listener unsubscribed during earlier callback in the same dispatch must not receive that event",
+    );
+
+    // 2. Reconnecting client (`subscribe({ afterSeq })`) catching up through re-entrant
+    //    replay mutations AND mid-dispatch subscriptions without drops or duplicates.
+    const replaySession = orderMgr.createSession({
+      provider: fastEchoProvider,
+      model: "echo-1",
+      cwd: tmpDir,
+    });
+    replaySession.setTitle("v1"); // seq 1
+    replaySession.setTitle("v2"); // seq 2
+
+    const reconnectingSeqs: number[] = [];
+    const stopReconnect = replaySession.subscribe(
+      (e) => {
+        if (e.seq !== null) reconnectingSeqs.push(e.seq);
+        if (e.seq === 1) {
+          replaySession.setTitle("v3-during-replay"); // seq 3
+        }
+      },
+      { afterSeq: 0 },
+    );
+    replaySession.setTitle("v4-live"); // seq 4
+    stopReconnect();
+    assert.deepEqual(
+      reconnectingSeqs,
+      [1, 2, 3, 4],
+      "Reconnecting subscriber must catch events committed during replay and seamlessly receive live events",
+    );
+
+    // Subscribe both an `afterSeq` client and a live-only client FROM INSIDE a live callback
+    // while another event is already committed and queued behind the current event.
+    const midReplayClientSeqs: number[] = [];
+    const midLiveOnlyClientSeqs: number[] = [];
+    let attachedMidDispatch = false;
+    const stopDriver = replaySession.subscribe((e) => {
+      if (e.seq === 5 && !attachedMidDispatch) {
+        attachedMidDispatch = true;
+        replaySession.setTitle("v6-queued-behind-5"); // seq 6 (queued!)
+        replaySession.subscribe(
+          (ev) => {
+            if (ev.seq !== null) midReplayClientSeqs.push(ev.seq);
+          },
+          { afterSeq: 3 },
+        );
+        replaySession.subscribe((ev) => {
+          if (ev.seq !== null) midLiveOnlyClientSeqs.push(ev.seq);
+        });
+      }
+    });
+    replaySession.setTitle("v5-trigger"); // seq 5 -> enqueues seq 6 & attaches clients
+    replaySession.setTitle("v7-after-attach"); // seq 7
+    stopDriver();
+
+    assert.deepEqual(
+      midReplayClientSeqs,
+      [4, 5, 6, 7],
+      "Mid-dispatch afterSeq subscriber must not duplicate already-replayed queued seq 6",
+    );
+    assert.deepEqual(
+      midLiveOnlyClientSeqs,
+      [7],
+      "Mid-dispatch live-only subscriber must only receive events committed after it subscribed",
+    );
+
+    // Per-subscription token isolation: independent unsub handles + high afterSeq clamping
+    const sharedSeqs: number[] = [];
+    const sharedListener = (ev: SessionEvent) => {
+      if (ev.seq !== null) sharedSeqs.push(ev.seq);
+    };
+    const unsubA = replaySession.subscribe(sharedListener);
+    const unsubB = replaySession.subscribe(sharedListener, { afterSeq: 999 });
+    unsubA(); // Must NOT cancel unsubB
+    replaySession.setTitle("v8-after-unsubA"); // seq 8
+    unsubB();
+    assert.deepEqual(
+      sharedSeqs,
+      [8],
+      "Unsubscribing one handle must not remove another subscription for the same callback, and future events after high afterSeq must still arrive",
+    );
+
+    // Late cancel during `assistant_message` must NOT persist `turn_end`,
+    // and `waitForIdle()` must wait across a chained turn started inside `turn_completed`.
+    const cancelMidTurnSession = orderMgr.createSession({
+      provider: fastEchoProvider,
+      model: "echo-1",
+      cwd: tmpDir,
+    });
+    const stopCancelMid = cancelMidTurnSession.subscribe((ev) => {
+      if (ev.type === "assistant_message") {
+        cancelMidTurnSession.cancel();
+      }
+    });
+    const midCancelOutcome = await cancelMidTurnSession.sendMessage("cancel on assistant_message");
+    stopCancelMid();
+    assert.equal(midCancelOutcome.ok, false);
+    const midCancelTypes = cancelMidTurnSession.getEvents().map((e) => e.type);
+    assert.equal(
+      midCancelTypes.includes("turn_end"),
+      false,
+      "Cancelling during assistant_message must abort before persisting turn_end",
+    );
+    assert.equal(midCancelTypes.at(-1), "turn_failed");
+
+    let chainedStarted = false;
+    const stopWaitChain = cancelMidTurnSession.subscribe((ev) => {
+      if (ev.type === "turn_completed" && !chainedStarted) {
+        chainedStarted = true;
+        void cancelMidTurnSession.sendMessage("chained turn for waitForIdle");
+      }
+    });
+    const firstForWait = cancelMidTurnSession.sendMessage("first turn for waitForIdle");
+    const idlePromise = cancelMidTurnSession.waitForIdle();
+    await firstForWait;
+    await idlePromise;
+    stopWaitChain();
+    assert.equal(chainedStarted, true);
+    assert.equal(
+      cancelMidTurnSession.hasActiveRun,
+      false,
+      "waitForIdle() must not resolve while a chained turn started in turn_completed is still active",
+    );
+    assert.equal(
+      cancelMidTurnSession.getMessages().length,
+      4,
+      "Both turns must have settled before waitForIdle() resolved",
+    );
+    await orderMgr.close();
+
+    // 3. Multi-connection SQLite TOCTOU delete race + InMemory parity + handle retirement
+    const deleteDbPath = path.join(tmpDir, "delete-race.db");
+    const peerStore = new SqliteSessionStore(deleteDbPath);
+    let injectCompetingRun = false;
+    class RacingDeleteStore extends SqliteSessionStore {
+      override deleteSession(id: string): boolean {
+        if (injectCompetingRun) {
+          injectCompetingRun = false;
+          // Another terminal claims the session right after our manager's local checks
+          peerStore.beginRun(id, {
+            turnId: "turn_competing_peer",
+            event: {
+              type: "user_message",
+              turnId: "turn_competing_peer",
+              content: "active work on peer terminal",
+            },
+          });
+        }
+        return super.deleteSession(id);
+      }
+    }
+
+    const racingStore = new RacingDeleteStore(deleteDbPath);
+    const racingMgr = new SessionManager({
+      store: racingStore,
+      resolveProvider: () => fastEchoProvider,
+      createTools: () => ({ tools: [], deferredHint: "" }),
+    });
+    const targetSession = racingMgr.createSession({
+      provider: fastEchoProvider,
+      model: "echo-1",
+      cwd: tmpDir,
+    });
+
+    injectCompetingRun = true;
+    assert.throws(
+      () => racingMgr.deleteSession(targetSession.id),
+      /Cannot delete running session/,
+      "Atomic store delete guard must reject when another connection claimed the run",
+    );
+
+    const surviving = peerStore.getSession(targetSession.id);
+    assert.ok(surviving, "Running session row must survive rejected delete");
+    assert.equal(surviving.record.status, "running");
+    const survivingEvents = peerStore.getEvents(targetSession.id);
+    assert.equal(survivingEvents.length, 1);
+    assert.equal(survivingEvents[0]?.type, "user_message");
+    assert.equal(
+      racingMgr.getSession(targetSession.id),
+      targetSession,
+      "Failed delete must NOT evict the cached handle from SessionManager",
+    );
+
+    // Once peer finishes its turn, deletion succeeds and retires the cached handle
+    peerStore.commitCheckpoint(
+      targetSession.id,
+      { status: "idle" },
+      { type: "turn_completed", turnId: "turn_competing_peer" },
+    );
+    assert.equal(racingMgr.deleteSession(targetSession.id), true);
+    assert.equal(peerStore.getSession(targetSession.id), null);
+    assert.equal(peerStore.getEvents(targetSession.id).length, 0);
+    assert.throws(
+      () => targetSession.setTitle("use after delete"),
+      /is closing/,
+      "Deleted session handle must be retired",
+    );
+    await racingMgr.close();
+    peerStore.close();
+
+    // InMemorySessionStore parity for atomic running-session delete guard
+    const memStore = new InMemorySessionStore();
+    memStore.createSession({
+      id: "ses_mem_running",
+      title: "Running in memory",
+      cwd: tmpDir,
+      providerId: "echo",
+      model: "echo-1",
+      promptCaching: true,
+      contextWindowOverride: null,
+      state: {
+        messages: [],
+        contextTracker: new ContextTracker(8192).snapshotState(),
+      },
+    });
+    memStore.beginRun("ses_mem_running", {
+      turnId: "turn_mem_1",
+      event: { type: "user_message", turnId: "turn_mem_1", content: "in flight" },
+    });
+    assert.throws(
+      () => memStore.deleteSession("ses_mem_running"),
+      /Cannot delete running session/,
+    );
+    assert.ok(memStore.getSession("ses_mem_running"));
+    assert.equal(memStore.getEvents("ses_mem_running").length, 1);
+
+    // Dead-PID crashed session must remain deletable without waiting for a restart
+    // (both SqliteSessionStore and InMemorySessionStore)
+    const deadOwnerPid = 888_777;
+    let deadOwnerAlive = true;
+    const deadPidDbPath = path.join(tmpDir, "dead-pid-delete.db");
+    const deadPidSqlite = new SqliteSessionStore(deadPidDbPath, {
+      ownerPid: deadOwnerPid,
+      isProcessAlive: (pid) => (pid === deadOwnerPid ? deadOwnerAlive : true),
+    });
+    deadPidSqlite.createSession({
+      id: "ses_dead_owner",
+      title: "Crashed run",
+      cwd: tmpDir,
+      providerId: "echo",
+      model: "echo-1",
+      promptCaching: true,
+      contextWindowOverride: null,
+      state: {
+        messages: [],
+        contextTracker: new ContextTracker(8192).snapshotState(),
+      },
+    });
+    deadPidSqlite.beginRun("ses_dead_owner", {
+      turnId: "turn_dead_1",
+      event: { type: "user_message", turnId: "turn_dead_1", content: "crashed" },
+    });
+    assert.throws(
+      () => deadPidSqlite.deleteSession("ses_dead_owner"),
+      /Cannot delete running session/,
+    );
+    deadOwnerAlive = false;
+    assert.equal(
+      deadPidSqlite.deleteSession("ses_dead_owner"),
+      true,
+      "SQLite deleteSession must allow removing an orphaned run whose owner PID is dead",
+    );
+    assert.equal(deadPidSqlite.getSession("ses_dead_owner"), null);
+    assert.equal(deadPidSqlite.getEvents("ses_dead_owner").length, 0);
+    deadPidSqlite.close();
+
+    let deadMemAlive = true;
+    const deadPidMem = new InMemorySessionStore({
+      ownerPid: deadOwnerPid,
+      isProcessAlive: (pid) => (pid === deadOwnerPid ? deadMemAlive : true),
+    });
+    deadPidMem.createSession({
+      id: "ses_dead_mem",
+      title: "Crashed mem run",
+      cwd: tmpDir,
+      providerId: "echo",
+      model: "echo-1",
+      promptCaching: true,
+      contextWindowOverride: null,
+      state: {
+        messages: [],
+        contextTracker: new ContextTracker(8192).snapshotState(),
+      },
+    });
+    deadPidMem.beginRun("ses_dead_mem", {
+      turnId: "turn_dead_mem",
+      event: { type: "user_message", turnId: "turn_dead_mem", content: "crashed" },
+    });
+    deadMemAlive = false;
+    assert.equal(
+      deadPidMem.deleteSession("ses_dead_mem"),
+      true,
+      "InMemory deleteSession must allow removing an orphaned run whose owner PID is dead",
+    );
+
+    // 4. Graceful daemon shutdown under load:
+    //    (a) `waitForIdle()` and `manager.close()` triggered synchronously from `user_message`
+    //    (b) Admission closed while draining + concurrent/repeated `close()` calls
+    //    (c) Displaced handle after `getSession(..., { reload: true })` cannot orphan a run
+    const shutdownDbPath = path.join(tmpDir, "shutdown-lifecycle.db");
+    class TracedCloseStore extends SqliteSessionStore {
+      ops: string[] = [];
+      closeCount = 0;
+
+      override commitCheckpoint(
+        id: string,
+        patch: Parameters<SqliteSessionStore["commitCheckpoint"]>[1],
+        event?: Parameters<SqliteSessionStore["commitCheckpoint"]>[2],
+        options?: Parameters<SqliteSessionStore["commitCheckpoint"]>[3],
+      ) {
+        this.ops.push(`commit:${event?.type ?? "checkpoint"}`);
+        return super.commitCheckpoint(id, patch, event, options);
+      }
+
+      override close(): void {
+        this.closeCount += 1;
+        this.ops.push("store:close");
+        super.close();
+      }
+    }
+
+    const slowAbortProvider: LLMProvider = {
+      id: "slow-abort",
+      async *streamTurn(req) {
+        // Wait asynchronously even if aborted before streamTurn is entered so rollback
+        // genuinely happens across a real timer tick after `user_message` callback returns.
+        await new Promise<void>((resolve) => {
+          const finish = () => setTimeout(resolve, 15);
+          if (req.signal?.aborted) {
+            finish();
+          } else {
+            req.signal?.addEventListener("abort", finish, { once: true });
+          }
+        });
+        req.signal?.throwIfAborted();
+        yield {
+          type: "response_complete",
+          assistantMessage: { role: "assistant", text: "done", toolCalls: [] },
+          stopReason: "end_turn",
+          usage: {
+            inputTokens: 1,
+            outputTokens: 1,
+            promptTokens: 1,
+            cacheReadTokens: 0,
+            cacheWriteTokens: 0,
+          },
+        };
+      },
+    };
+
+    const tracedStoreA = new TracedCloseStore(shutdownDbPath);
+    const mgrA = new SessionManager({
+      store: tracedStoreA,
+      resolveProvider: () => slowAbortProvider,
+      createTools: () => ({ tools: [], deferredHint: "" }),
+    });
+    const sessionA = mgrA.createSession({
+      provider: slowAbortProvider,
+      model: "slow-1",
+      cwd: tmpDir,
+    });
+
+    // Displaced handle from an idle reload must be retired immediately even when lastSeq is unchanged
+    const reloadedA = mgrA.getSession(sessionA.id, { reload: true });
+    assert.ok(reloadedA && reloadedA !== sessionA);
+    assert.throws(
+      () => sessionA.setTitle("orphaned edit"),
+      /is closing/,
+      "Displaced handle after idle reload must reject mutations",
+    );
+    assert.throws(
+      () => sessionA.subscribe(() => {}),
+      /is closing/,
+      "Displaced handle must reject new subscriptions",
+    );
+    assert.throws(
+      () => sessionA.getEvents(),
+      /is closing/,
+      "Displaced handle must reject getEvents()",
+    );
+    await assert.rejects(
+      () => sessionA.sendMessage("orphaned turn"),
+      /is closing/,
+      "Displaced handle after idle reload must not start an untracked run",
+    );
+
+    let waitForIdleSawActiveRun: boolean | null = null;
+    let closeFromUserMsg1: Promise<void> | null = null;
+    let closeFromUserMsg2: Promise<void> | null = null;
+
+    reloadedA.subscribe((e) => {
+      if (e.type === "user_message") {
+        void reloadedA.waitForIdle().then(() => {
+          waitForIdleSawActiveRun = reloadedA.hasActiveRun;
+        });
+        // Simulate SIGINT + SIGTERM racing during the opening event callback
+        closeFromUserMsg1 = mgrA.close();
+        closeFromUserMsg2 = mgrA.close();
+      }
+    });
+
+    const turnOutcome = await reloadedA.sendMessage("shutdown during user_message");
+    assert.equal(turnOutcome.ok, false);
+    if (!turnOutcome.ok) {
+      assert.equal(turnOutcome.aborted, true);
+    }
+    assert.ok(closeFromUserMsg1 && closeFromUserMsg2);
+    assert.equal(
+      closeFromUserMsg1,
+      closeFromUserMsg2,
+      "Concurrent close() calls must share a single drain promise",
+    );
+
+    // Admission must be closed both while draining and after shutdown finishes
+    assert.throws(
+      () =>
+        mgrA.createSession({
+          provider: slowAbortProvider,
+          model: "slow-1",
+          cwd: tmpDir,
+        }),
+      /SessionManager is closing or closed/,
+    );
+    assert.throws(
+      () => mgrA.getSession(reloadedA.id),
+      /SessionManager is closing or closed/,
+    );
+    assert.throws(
+      () => mgrA.deleteSession(reloadedA.id),
+      /SessionManager is closing or closed/,
+    );
+    assert.throws(
+      () => mgrA.listSessions(),
+      /SessionManager is closing or closed/,
+    );
+
+    await Promise.all([closeFromUserMsg1, closeFromUserMsg2]);
+    // Repeated close() after completion must be an idempotent no-op
+    await mgrA.close();
+
+    assert.equal(
+      waitForIdleSawActiveRun,
+      false,
+      "waitForIdle() invoked during user_message must not resolve while hasActiveRun is true",
+    );
+    assert.equal(
+      tracedStoreA.closeCount,
+      1,
+      "store.close() must be invoked exactly once across concurrent & repeated close() calls",
+    );
+    assert.deepEqual(
+      tracedStoreA.ops,
+      ["commit:turn_failed", "store:close"],
+      "Rollback checkpoint must commit strictly before SQLite closes",
+    );
+
+    // Reopen from disk to confirm zero crashed/running residue
+    const checkStore = new SqliteSessionStore(shutdownDbPath);
+    const checkMgr = new SessionManager({
+      store: checkStore,
+      resolveProvider: () => slowAbortProvider,
+      createTools: () => ({ tools: [], deferredHint: "" }),
+    });
+    assert.equal(checkMgr.recoveredInterruptedCount, 0);
+    const finalPersisted = checkStore.getSession(reloadedA.id);
+    assert.ok(finalPersisted);
+    assert.equal(finalPersisted.record.status, "idle");
+    assert.equal(finalPersisted.record.messageCount, 0);
+    assert.equal(
+      checkStore.getEvents(reloadedA.id).at(-1)?.type,
+      "turn_failed",
+    );
+    await checkMgr.close();
+
+    // Re-entrant `manager.close()` invoked synchronously from an AbortSignal listener
+    // during `beginClose()` must share the same closePromise and call `store.close()` once.
+    const reentrantCloseDb = path.join(tmpDir, "reentrant-close.db");
+    const reentrantStore = new TracedCloseStore(reentrantCloseDb);
+    let reentrantClosePromise: Promise<void> | null = null;
+    let reentrantMgr!: SessionManager;
+    const abortHookProvider: LLMProvider = {
+      id: "abort-hook",
+      async *streamTurn(req) {
+        await new Promise<void>((resolve) => {
+          req.signal?.addEventListener(
+            "abort",
+            () => {
+              reentrantClosePromise = reentrantMgr.close();
+              setTimeout(resolve, 10);
+            },
+            { once: true },
+          );
+        });
+        req.signal?.throwIfAborted();
+      },
+    };
+    reentrantMgr = new SessionManager({
+      store: reentrantStore,
+      resolveProvider: () => abortHookProvider,
+      createTools: () => ({ tools: [], deferredHint: "" }),
+    });
+    const reentrantSession = reentrantMgr.createSession({
+      provider: abortHookProvider,
+      model: "hook-1",
+      cwd: tmpDir,
+    });
+    const inFlightHookTurn = reentrantSession.sendMessage("trigger abort hook");
+    // Yield a macrotask so provider.streamTurn registers its abort listener
+    await new Promise((r) => setTimeout(r, 10));
+    const outerClosePromise = reentrantMgr.close();
+    assert.equal(
+      reentrantClosePromise,
+      outerClosePromise,
+      "Re-entrant manager.close() inside abort listener must share the active closePromise",
+    );
+    await Promise.all([outerClosePromise, inFlightHookTurn]);
+    assert.equal(
+      reentrantStore.closeCount,
+      1,
+      "Re-entrant close() inside abort listener must close SQLite exactly once",
+    );
+    assert.deepEqual(
+      reentrantStore.ops,
+      ["commit:turn_failed", "store:close"],
+      "Rollback must still commit before SQLite closes under re-entrant close()",
+    );
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+
+  console.log("PASS: ordered event delivery, atomic store delete guard & shutdown ownership");
+}
+
 function verifyCliHelp() {
   const cli = fileURLToPath(new URL("./index.ts", import.meta.url));
   const help = execFileSync(process.execPath, ["--import", "tsx", cli, "--help"], {
@@ -4123,3 +4785,4 @@ await verifyBashToolLifecycleAndAdversarialCases();
 await verifyModelCatalogAndSeedConfig();
 await verifyCatalogEnforcementAndConcurrencyGuards();
 await verifyInteractivePickerAndRenderer();
+await verifySessionEventOrderingDeleteAndShutdownBehavior();
