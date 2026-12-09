@@ -56,10 +56,17 @@ export interface PickerOutputStream {
   columns?: number;
 }
 
+export type PickerAbortReason = "ctrl_c" | "sigterm" | "signal";
+
 export type PickerResult<T> =
   | { status: "confirmed"; value: T }
   | { status: "cancelled" }
-  | { status: "aborted" };
+  | { status: "aborted"; reason?: PickerAbortReason };
+
+export interface PickerViewport {
+  columns?: number;
+  rows?: number;
+}
 
 export function filterPickerOptions<T>(
   options: readonly PickerOption<T>[],
@@ -254,56 +261,87 @@ export function reducePickerKey<T>(
   return state;
 }
 
-export function renderPickerLines<T>(state: PickerState<T>): string[] {
-  const lines: string[] = [];
-  lines.push(`${chalk.bold.white(state.title)}${state.subtitle ? `  ${chalk.dim(state.subtitle)}` : ""}`);
-  if (state.notice) {
-    lines.push(chalk.yellow(`  ! ${state.notice}`));
-  }
-  if (state.filterable && state.filter) {
-    lines.push(`  ${chalk.dim("filter:")} ${chalk.cyan(state.filter)}`);
-  }
+const GRAPHEME_SEGMENTER = new Intl.Segmenter(undefined, {
+  granularity: "grapheme",
+});
+const ZERO_WIDTH_GRAPHEME_RE =
+  /^[\p{Cc}\p{Cf}\p{Mn}\p{Me}\u200B-\u200D\uFE0E\uFE0F\uFEFF]+$/u;
+const EMOJI_PRESENTATION_RE = /\p{Emoji_Presentation}/u;
+const EXTENDED_PICTOGRAPHIC_RE = /\p{Extended_Pictographic}/u;
+const REGIONAL_INDICATOR_PAIR_RE = /^\p{Regional_Indicator}{2}$/u;
+const KEYCAP_SEQUENCE_RE = /^[0-9#*]\uFE0F?\u20E3$/u;
+const ANSI_ESCAPE_RE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))/g;
 
-  const filtered = filterPickerOptions(state.options, state.filter);
-  if (filtered.length === 0) {
-    lines.push(`  ${chalk.dim("(no matching options)")}`);
-  } else {
-    const start = state.scrollOffset;
-    const end = Math.min(filtered.length, start + state.maxVisible);
-    if (start > 0) {
-      lines.push(chalk.dim(`  ↑ ${start} more`));
-    }
-    for (let i = start; i < end; i++) {
-      const opt = filtered[i]!;
-      const isSelected = i === state.cursor && !opt.disabled;
-      const pointer = opt.disabled
-        ? chalk.dim("×")
-        : isSelected
-          ? chalk.cyan("❯")
-          : " ";
-      const label = opt.disabled
-        ? chalk.dim(opt.label)
-        : isSelected
-          ? chalk.bold.cyan(opt.label)
-          : chalk.white(opt.label);
-      const detail = opt.detail ? ` ${chalk.dim(opt.detail)}` : "";
-      const badge = opt.badge ? ` ${chalk.green(`[${opt.badge}]`)}` : "";
-      const disabledReason =
-        opt.disabled && opt.disabledReason
-          ? ` ${chalk.yellow(`(${opt.disabledReason})`)}`
-          : "";
-      lines.push(`  ${pointer} ${label}${detail}${badge}${disabledReason}`);
-    }
-    if (end < filtered.length) {
-      lines.push(chalk.dim(`  ↓ ${filtered.length - end} more`));
+function isEastAsianWideCodePoint(cp: number): boolean {
+  return (
+    (cp >= 0x1100 && cp <= 0x115f) ||
+    cp === 0x2329 ||
+    cp === 0x232a ||
+    (cp >= 0x2e80 && cp <= 0x303e) ||
+    (cp >= 0x3040 && cp <= 0x3247) ||
+    (cp >= 0x3250 && cp <= 0x4dbf) ||
+    (cp >= 0x4e00 && cp <= 0xa4c6) ||
+    (cp >= 0xa960 && cp <= 0xa97c) ||
+    (cp >= 0xac00 && cp <= 0xd7a3) ||
+    (cp >= 0xf900 && cp <= 0xfaff) ||
+    (cp >= 0xfe10 && cp <= 0xfe19) ||
+    (cp >= 0xfe30 && cp <= 0xfe6b) ||
+    (cp >= 0xff01 && cp <= 0xff60) ||
+    (cp >= 0xffe0 && cp <= 0xffe6) ||
+    (cp >= 0x1b000 && cp <= 0x1b001) ||
+    (cp >= 0x1f200 && cp <= 0x1f251) ||
+    (cp >= 0x20000 && cp <= 0x3fffd)
+  );
+}
+
+function graphemeDisplayWidth(grapheme: string): number {
+  if (!grapheme || ZERO_WIDTH_GRAPHEME_RE.test(grapheme)) {
+    return 0;
+  }
+  if (grapheme.includes("\uFE0E")) {
+    const cp = grapheme.codePointAt(0);
+    return cp !== undefined && isEastAsianWideCodePoint(cp) ? 2 : 1;
+  }
+  if (
+    REGIONAL_INDICATOR_PAIR_RE.test(grapheme) ||
+    KEYCAP_SEQUENCE_RE.test(grapheme) ||
+    EMOJI_PRESENTATION_RE.test(grapheme) ||
+    (EXTENDED_PICTOGRAPHIC_RE.test(grapheme) &&
+      (grapheme.includes("\uFE0F") || grapheme.includes("\u200D")))
+  ) {
+    return 2;
+  }
+  const cp = grapheme.codePointAt(0);
+  if (cp !== undefined && isEastAsianWideCodePoint(cp)) {
+    return 2;
+  }
+  return 1;
+}
+
+export function stringDisplayWidth(text: string): number {
+  const plain = stripVTControlCharacters(text);
+  let width = 0;
+  for (const { segment } of GRAPHEME_SEGMENTER.segment(plain)) {
+    width += graphemeDisplayWidth(segment);
+  }
+  return width;
+}
+
+function countSingleLinePhysicalRows(line: string, width: number): number {
+  const plain = stripVTControlCharacters(line);
+  let rows = 1;
+  let col = 0;
+  for (const { segment } of GRAPHEME_SEGMENTER.segment(plain)) {
+    const w = graphemeDisplayWidth(segment);
+    if (w === 0) continue;
+    if (col + w > width && col > 0) {
+      rows++;
+      col = w;
+    } else {
+      col += w;
     }
   }
-
-  const hint = state.filterable
-    ? "↑/↓ move · type to filter · Enter select · Esc cancel"
-    : "↑/↓ move · Enter select · Esc cancel";
-  lines.push(chalk.dim(`  ${hint}`));
-  return lines;
+  return rows;
 }
 
 export function countPhysicalRows(
@@ -313,10 +351,315 @@ export function countPhysicalRows(
   const width = columns && columns > 0 ? Math.floor(columns) : 80;
   let total = 0;
   for (const line of lines) {
-    const visibleLen = stripVTControlCharacters(line).length;
-    total += Math.max(1, Math.ceil(visibleLen / width));
+    total += countSingleLinePhysicalRows(line, width);
   }
   return total;
+}
+
+/**
+ * Truncate an ANSI-styled line so that it occupies at most `maxRows` physical
+ * rows in a terminal of `width` columns, appending `…` without splitting
+ * grapheme clusters or leaking ANSI color codes.
+ */
+export function truncateToPhysicalRows(
+  line: string,
+  width: number,
+  maxRows: number,
+): string {
+  const safeWidth = Math.max(1, Math.floor(width));
+  const safeMaxRows = Math.max(1, Math.floor(maxRows));
+  if (countSingleLinePhysicalRows(line, safeWidth) <= safeMaxRows) {
+    return line;
+  }
+  if (safeWidth === 1 && safeMaxRows === 1) {
+    return "…";
+  }
+
+  let out = "";
+  let row = 1;
+  let col = 0;
+  let hasAnsi = false;
+  let truncated = false;
+
+  const appendTextChunk = (chunk: string): boolean => {
+    for (const { segment } of GRAPHEME_SEGMENTER.segment(chunk)) {
+      const w = graphemeDisplayWidth(segment);
+      if (w === 0) {
+        out += segment;
+        continue;
+      }
+
+      let nextRow = row;
+      let nextCol = col;
+      if (nextCol + w > safeWidth && nextCol > 0) {
+        nextRow++;
+        nextCol = w;
+      } else {
+        nextCol += w;
+      }
+
+      // Reserve 1 column on the final allowed row for the ellipsis `…`.
+      const exceedsBudget =
+        nextRow > safeMaxRows ||
+        (nextRow === safeMaxRows && nextCol > safeWidth - 1);
+      if (exceedsBudget) {
+        truncated = true;
+        return false;
+      }
+
+      out += segment;
+      row = nextRow;
+      col = nextCol;
+    }
+    return true;
+  };
+
+  ANSI_ESCAPE_RE.lastIndex = 0;
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = ANSI_ESCAPE_RE.exec(line)) !== null) {
+    if (match.index > lastIndex) {
+      if (!appendTextChunk(line.slice(lastIndex, match.index))) {
+        break;
+      }
+    }
+    hasAnsi = true;
+    out += match[0];
+    lastIndex = match.index + match[0].length;
+  }
+  if (!truncated && lastIndex < line.length) {
+    appendTextChunk(line.slice(lastIndex));
+  }
+
+  if (truncated) {
+    out += "…";
+    if (hasAnsi) {
+      out += "\x1b[0m";
+    }
+  }
+  return out;
+}
+
+function formatPickerOptionLine<T>(
+  opt: PickerOption<T>,
+  isSelected: boolean,
+): string {
+  const pointer = opt.disabled
+    ? chalk.dim("×")
+    : isSelected
+      ? chalk.cyan("❯")
+      : " ";
+  const label = opt.disabled
+    ? chalk.dim(opt.label)
+    : isSelected
+      ? chalk.bold.cyan(opt.label)
+      : chalk.white(opt.label);
+  const detail = opt.detail ? ` ${chalk.dim(opt.detail)}` : "";
+  const badge = opt.badge ? ` ${chalk.green(`[${opt.badge}]`)}` : "";
+  const disabledReason =
+    opt.disabled && opt.disabledReason
+      ? ` ${chalk.yellow(`(${opt.disabledReason})`)}`
+      : "";
+  return `  ${pointer} ${label}${detail}${badge}${disabledReason}`;
+}
+
+export function renderPickerLines<T>(
+  state: PickerState<T>,
+  viewport?: PickerViewport,
+): string[] {
+  const width =
+    viewport?.columns && viewport.columns > 0
+      ? Math.floor(viewport.columns)
+      : 80;
+  const hasRowBudget =
+    viewport?.rows !== undefined &&
+    Number.isFinite(viewport.rows) &&
+    viewport.rows > 0;
+  const maxFrameRows = hasRowBudget
+    ? Math.max(1, Math.floor(viewport!.rows!) - 1)
+    : Number.POSITIVE_INFINITY;
+
+  let titleLine: string | null =
+    `${chalk.bold.white(state.title)}${state.subtitle ? `  ${chalk.dim(state.subtitle)}` : ""}`;
+  let noticeLine: string | null = state.notice
+    ? chalk.yellow(`  ! ${state.notice}`)
+    : null;
+  let filterLine: string | null =
+    state.filterable && state.filter
+      ? `  ${chalk.dim("filter:")} ${chalk.cyan(state.filter)}`
+      : null;
+  const hintText = state.filterable
+    ? "↑/↓ move · type to filter · Enter select · Esc cancel"
+    : "↑/↓ move · Enter select · Esc cancel";
+  let hintLine: string | null = chalk.dim(`  ${hintText}`);
+
+  const rowCost = (line: string | null): number =>
+    line === null ? 0 : countSingleLinePhysicalRows(line, width);
+
+  const chromeRows = (): number =>
+    rowCost(titleLine) +
+    rowCost(noticeLine) +
+    rowCost(filterLine) +
+    rowCost(hintLine);
+
+  const filtered = filterPickerOptions(state.options, state.filter);
+
+  if (!hasRowBudget) {
+    const lines: string[] = [titleLine];
+    if (noticeLine) lines.push(noticeLine);
+    if (filterLine) lines.push(filterLine);
+
+    if (filtered.length === 0) {
+      lines.push(`  ${chalk.dim("(no matching options)")}`);
+    } else {
+      const start = state.scrollOffset;
+      const end = Math.min(filtered.length, start + state.maxVisible);
+      if (start > 0) {
+        lines.push(chalk.dim(`  ↑ ${start} more`));
+      }
+      for (let i = start; i < end; i++) {
+        const opt = filtered[i]!;
+        lines.push(formatPickerOptionLine(opt, i === state.cursor && !opt.disabled));
+      }
+      if (end < filtered.length) {
+        lines.push(chalk.dim(`  ↓ ${filtered.length - end} more`));
+      }
+    }
+
+    lines.push(hintLine);
+    return lines;
+  }
+
+  // Fit chrome within `maxFrameRows`, reserving at least 1 row for options when possible.
+  if (maxFrameRows === 1) {
+    return [truncateToPhysicalRows(titleLine, width, 1)];
+  }
+
+  if (chromeRows() + 1 > maxFrameRows) {
+    hintLine = truncateToPhysicalRows(hintLine, width, 1);
+  }
+  if (chromeRows() + 1 > maxFrameRows) {
+    titleLine = truncateToPhysicalRows(titleLine, width, 1);
+    if (filterLine) filterLine = truncateToPhysicalRows(filterLine, width, 1);
+    if (noticeLine) noticeLine = truncateToPhysicalRows(noticeLine, width, 1);
+  }
+  if (chromeRows() + 1 > maxFrameRows) {
+    hintLine = null;
+  }
+  if (chromeRows() + 1 > maxFrameRows) {
+    noticeLine = null;
+  }
+  if (chromeRows() + 1 > maxFrameRows) {
+    filterLine = null;
+  }
+
+  const optionBudget = Math.max(1, maxFrameRows - chromeRows());
+  const optionSection: string[] = [];
+
+  if (filtered.length === 0) {
+    optionSection.push(
+      truncateToPhysicalRows(`  ${chalk.dim("(no matching options)")}`, width, optionBudget),
+    );
+  } else {
+    const formatted = filtered.map((opt, idx) =>
+      formatPickerOptionLine(opt, idx === state.cursor && !opt.disabled),
+    );
+    const formattedRows = formatted.map((line) =>
+      countSingleLinePhysicalRows(line, width),
+    );
+
+    const anchor =
+      state.cursor >= 0 && state.cursor < filtered.length
+        ? state.cursor
+        : Math.max(0, Math.min(state.scrollOffset, filtered.length - 1));
+    const preferredStart = Math.max(0, Math.min(state.scrollOffset, anchor));
+
+    const topIndicator = (s: number): string | null =>
+      s > 0 ? chalk.dim(`  ↑ ${s} more`) : null;
+    const bottomIndicator = (e: number): string | null =>
+      e < filtered.length ? chalk.dim(`  ↓ ${filtered.length - e} more`) : null;
+
+    const windowRowCost = (s: number, e: number): number => {
+      let sum = rowCost(topIndicator(s)) + rowCost(bottomIndicator(e));
+      for (let i = s; i < e; i++) {
+        sum += formattedRows[i]!;
+      }
+      return sum;
+    };
+
+    let start = anchor;
+    let end = anchor + 1;
+
+    if (windowRowCost(start, end) <= optionBudget) {
+      // Expand back toward `preferredStart` to preserve stable scroll position.
+      while (
+        start > preferredStart &&
+        end - start < state.maxVisible &&
+        windowRowCost(start - 1, end) <= optionBudget
+      ) {
+        start--;
+      }
+      // Expand downward within the remaining physical row budget.
+      while (
+        end < filtered.length &&
+        end - start < state.maxVisible &&
+        windowRowCost(start, end + 1) <= optionBudget
+      ) {
+        end++;
+      }
+      // Use any remaining vertical room above `start`.
+      while (
+        start > 0 &&
+        end - start < state.maxVisible &&
+        windowRowCost(start - 1, end) <= optionBudget
+      ) {
+        start--;
+      }
+
+      const topLine = topIndicator(start);
+      if (topLine) optionSection.push(topLine);
+      for (let i = start; i < end; i++) {
+        optionSection.push(formatted[i]!);
+      }
+      const bottomLine = bottomIndicator(end);
+      if (bottomLine) optionSection.push(bottomLine);
+    } else {
+      // Even the anchored option plus overflow indicators exceeds `optionBudget`:
+      // keep indicators only if they still leave >= 1 row for the active option,
+      // and truncate the active option to fit the remaining rows.
+      let topLine = topIndicator(start);
+      let bottomLine = bottomIndicator(end);
+      if (topLine) topLine = truncateToPhysicalRows(topLine, width, 1);
+      if (bottomLine) bottomLine = truncateToPhysicalRows(bottomLine, width, 1);
+
+      while (rowCost(topLine) + rowCost(bottomLine) + 1 > optionBudget) {
+        if (bottomLine) {
+          bottomLine = null;
+        } else if (topLine) {
+          topLine = null;
+        } else {
+          break;
+        }
+      }
+
+      const anchorBudget = Math.max(
+        1,
+        optionBudget - rowCost(topLine) - rowCost(bottomLine),
+      );
+      if (topLine) optionSection.push(topLine);
+      optionSection.push(
+        truncateToPhysicalRows(formatted[anchor]!, width, anchorBudget),
+      );
+      if (bottomLine) optionSection.push(bottomLine);
+    }
+  }
+
+  const lines: string[] = [titleLine];
+  if (noticeLine) lines.push(noticeLine);
+  if (filterLine) lines.push(filterLine);
+  lines.push(...optionSection);
+  if (hintLine) lines.push(hintLine);
+  return lines;
 }
 
 function removeListener(
@@ -340,11 +683,18 @@ export async function runSelectPicker<T>(params: {
   filterable?: boolean;
   input: PickerInputStream;
   output: PickerOutputStream;
+  signal?: AbortSignal;
   /** Internal testing hook: skip `readline.emitKeypressEvents` when passing a mock emitter. */
   skipEmitKeypressEvents?: boolean;
+  /** Internal testing hook: override default `process.kill(process.pid, sig)` when re-raising standalone SIGTERM. */
+  onTerminateSignal?: (signal: NodeJS.Signals) => void;
 }): Promise<PickerResult<T>> {
   const { input, output } = params;
-  const maxVisible = Math.max(4, Math.min(12, (output.rows ?? 24) - 8));
+  if (params.signal?.aborted) {
+    return { status: "aborted", reason: "signal" };
+  }
+
+  const maxVisible = Math.max(1, Math.min(12, (output.rows ?? 24) - 6));
 
   let state = createPickerState({
     title: params.title,
@@ -363,6 +713,7 @@ export async function runSelectPicker<T>(params: {
   const hadRawMode = Boolean(input.isRaw);
   const canSetRaw = typeof input.setRawMode === "function" && Boolean(input.isTTY);
   let renderedLines = 0;
+  let sigtermReceived = false;
 
   const clearFrame = () => {
     if (renderedLines > 0) {
@@ -373,9 +724,12 @@ export async function runSelectPicker<T>(params: {
 
   const drawFrame = () => {
     clearFrame();
-    const lines = renderPickerLines(state);
+    const lines = renderPickerLines(state, {
+      columns: output.columns ?? 80,
+      rows: output.rows ?? 24,
+    });
     output.write(`${lines.join("\n")}\n`);
-    renderedLines = countPhysicalRows(lines, output.columns);
+    renderedLines = countPhysicalRows(lines, output.columns ?? 80);
   };
 
   if (canSetRaw) {
@@ -384,18 +738,32 @@ export async function runSelectPicker<T>(params: {
   input.resume?.();
   output.write("\x1b[?25l");
 
+  let result: PickerResult<T>;
   try {
     drawFrame();
 
-    return await new Promise<PickerResult<T>>((resolve) => {
+    result = await new Promise<PickerResult<T>>((resolve) => {
+      let settled = false;
+      const finish = (res: PickerResult<T>) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(res);
+      };
+
       const cleanup = () => {
         removeListener(input, "keypress", onKeypress);
         process.off("SIGTERM", onSigTerm);
+        params.signal?.removeEventListener("abort", onAbort);
       };
 
       const onSigTerm = () => {
-        cleanup();
-        resolve({ status: "aborted" });
+        sigtermReceived = true;
+        finish({ status: "aborted", reason: "sigterm" });
+      };
+
+      const onAbort = () => {
+        finish({ status: "aborted", reason: "signal" });
       };
 
       const onKeypress = (str: string | undefined, key: PickerKeyInput | undefined) => {
@@ -409,18 +777,15 @@ export async function runSelectPicker<T>(params: {
         state = next;
 
         if (state.status === "confirmed") {
-          cleanup();
-          resolve({ status: "confirmed", value: state.selectedValue as T });
+          finish({ status: "confirmed", value: state.selectedValue as T });
           return;
         }
         if (state.status === "cancelled") {
-          cleanup();
-          resolve({ status: "cancelled" });
+          finish({ status: "cancelled" });
           return;
         }
         if (state.status === "aborted") {
-          cleanup();
-          resolve({ status: "aborted" });
+          finish({ status: "aborted", reason: "ctrl_c" });
           return;
         }
         drawFrame();
@@ -428,6 +793,7 @@ export async function runSelectPicker<T>(params: {
 
       input.on("keypress", onKeypress);
       process.once("SIGTERM", onSigTerm);
+      params.signal?.addEventListener("abort", onAbort, { once: true });
     });
   } finally {
     clearFrame();
@@ -436,6 +802,19 @@ export async function runSelectPicker<T>(params: {
       input.setRawMode!(hadRawMode);
     }
   }
+
+  // If SIGTERM arrived and no caller-level SIGTERM handler remains to finish
+  // shutdown, re-deliver SIGTERM now that the terminal has been restored.
+  if (sigtermReceived && process.listenerCount("SIGTERM") === 0) {
+    const deliver =
+      params.onTerminateSignal ??
+      ((sig: NodeJS.Signals) => {
+        process.kill(process.pid, sig);
+      });
+    deliver("SIGTERM");
+  }
+
+  return result;
 }
 
 function formatModelOption(
@@ -464,7 +843,9 @@ export async function pickModelForProvider(params: {
   notice?: string;
   input: PickerInputStream;
   output: PickerOutputStream;
+  signal?: AbortSignal;
   skipEmitKeypressEvents?: boolean;
+  onTerminateSignal?: (signal: NodeJS.Signals) => void;
 }): Promise<PickerResult<string>> {
   const models = getAllowedModels(params.catalog, params.providerId);
   const options = models.map((m) => formatModelOption(m, params.activeModel));
@@ -477,7 +858,9 @@ export async function pickModelForProvider(params: {
     filterable: true,
     input: params.input,
     output: params.output,
+    signal: params.signal,
     skipEmitKeypressEvents: params.skipEmitKeypressEvents,
+    onTerminateSignal: params.onTerminateSignal,
   });
 }
 
@@ -489,8 +872,10 @@ export async function pickProviderAndModel(params: {
   historyMessageCount?: number;
   input: PickerInputStream;
   output: PickerOutputStream;
+  signal?: AbortSignal;
   skipEmitKeypressEvents?: boolean;
-}): Promise<{ providerId: ProviderId; model: string } | null> {
+  onTerminateSignal?: (signal: NodeJS.Signals) => void;
+}): Promise<PickerResult<{ providerId: ProviderId; model: string }>> {
   const providers = getProviderAvailability(params.catalog, params.env);
   let highlightProvider: ProviderId | undefined =
     params.activeProviderId as ProviderId | undefined;
@@ -513,11 +898,16 @@ export async function pickProviderAndModel(params: {
       filterable: false,
       input: params.input,
       output: params.output,
+      signal: params.signal,
       skipEmitKeypressEvents: params.skipEmitKeypressEvents,
+      onTerminateSignal: params.onTerminateSignal,
     });
 
-    if (providerChoice.status !== "confirmed") {
-      return null;
+    if (providerChoice.status === "cancelled") {
+      return { status: "cancelled" };
+    }
+    if (providerChoice.status === "aborted") {
+      return { status: "aborted", reason: providerChoice.reason };
     }
 
     const chosenProvider = providerChoice.value;
@@ -540,14 +930,19 @@ export async function pickProviderAndModel(params: {
       notice,
       input: params.input,
       output: params.output,
+      signal: params.signal,
       skipEmitKeypressEvents: params.skipEmitKeypressEvents,
+      onTerminateSignal: params.onTerminateSignal,
     });
 
     if (modelChoice.status === "confirmed") {
-      return { providerId: chosenProvider, model: modelChoice.value };
+      return {
+        status: "confirmed",
+        value: { providerId: chosenProvider, model: modelChoice.value },
+      };
     }
     if (modelChoice.status === "aborted") {
-      return null;
+      return { status: "aborted", reason: modelChoice.reason };
     }
     // `cancelled` (Esc) on model step loops back to provider picker!
   }

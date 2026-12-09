@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -59,6 +59,8 @@ import {
   reducePickerKey,
   renderPickerLines,
   runSelectPicker,
+  stringDisplayWidth,
+  truncateToPhysicalRows,
   type PickerInputStream,
 } from "./ui/picker.js";
 import { TerminalController } from "./ui/terminal.js";
@@ -3226,13 +3228,30 @@ async function verifyCatalogEnforcementAndConcurrencyGuards() {
       () => sessionB.setTitle("Concurrent rename"),
       /currently running/,
     );
-    // Reloading a running cached session must also reject cleanly
+    // Reloading a running cached session owned by THIS manager must reject cleanly
     assert.throws(
       () => mgrA.getSession(sessionA.id, { reload: true }),
       /Cannot reload running session/,
     );
 
-    // Finish turn A -> DB advances last_seq past B's stale snapshot
+    // Reloading from a DIFFERENT manager while sessionA is running caches a snapshot
+    // with `isRunning === true` and `hasActiveRun === false`. It must NOT permanently
+    // lock out future reloads once sessionA finishes!
+    const runningSnapshotB = mgrB.getSession(sessionA.id, { reload: true });
+    assert.ok(runningSnapshotB);
+    assert.equal(runningSnapshotB.isRunning, true);
+    assert.equal(runningSnapshotB.hasActiveRun, false);
+    assert.equal(runningSnapshotB.cancel(), false);
+    await assert.rejects(
+      () => runningSnapshotB.sendMessage("blocked while other process runs"),
+      /already running/,
+    );
+    assert.throws(
+      () => mgrB.deleteSession(sessionA.id),
+      /Cannot delete running session/,
+    );
+
+    // Finish turn A -> DB advances last_seq past B's stale snapshot and returns to idle
     releaseSlow();
     const turnARes = await activeTurnA;
     assert.equal(turnARes.ok, true);
@@ -3257,10 +3276,12 @@ async function verifyCatalogEnforcementAndConcurrencyGuards() {
     );
     assert.equal(sessionB.isRunning, false);
 
-    // Explicit reload refreshes idle cached session B from SQLite so it can continue cleanly
-    assert.equal(mgrB.getSession(sessionA.id), sessionB);
+    // Explicit reload on mgrB (whose cache currently holds `runningSnapshotB` with stale `isRunning === true`)
+    // MUST succeed now that sessionA is idle in SQLite!
+    assert.equal(mgrB.getSession(sessionA.id), runningSnapshotB);
     const reloadedB = mgrB.getSession(sessionA.id, { reload: true });
-    assert.ok(reloadedB && reloadedB !== sessionB);
+    assert.ok(reloadedB && reloadedB !== runningSnapshotB);
+    assert.equal(reloadedB.isRunning, false);
     assert.equal(reloadedB.getRecord().lastSeq, sessionA.getRecord().lastSeq);
     assert.equal(reloadedB.getMessages().length, 2);
     const reloadedTurn = await reloadedB.sendMessage("after reload");
@@ -3597,8 +3618,11 @@ async function verifyInteractivePickerAndRenderer() {
 
     const choice = await pickPromise;
     assert.deepEqual(choice, {
-      providerId: "omlx",
-      model: "Qwen3.8-27B-4bit",
+      status: "confirmed",
+      value: {
+        providerId: "omlx",
+        model: "Qwen3.8-27B-4bit",
+      },
     });
     assert.equal(input.isRaw, false, "Raw mode must be restored on exit");
     assert.equal(input.listenerCount("keypress"), 0, "No keypress listener leaks");
@@ -3622,9 +3646,139 @@ async function verifyInteractivePickerAndRenderer() {
     input.emit("keypress", "\x03", { name: "c", ctrl: true });
     const res = await pickPromise;
     assert.equal(res.status, "aborted");
+    assert.equal(res.reason, "ctrl_c");
     assert.equal(input.isRaw, false);
     assert.equal(input.listenerCount("keypress"), 0);
     assert.ok(chunks.join("").includes("\x1b[?25h"));
+  }
+
+  // Flow B2: SIGTERM restores terminal FIRST and preserves requested shutdown (both unit + real subprocess)
+  {
+    const { input, output, chunks } = createMockTty();
+    let terminatedWith: NodeJS.Signals | null = null;
+    let cursorRestoredBeforeSignal = false;
+    let rawRestoredBeforeSignal = false;
+
+    const pickPromise = runSelectPicker({
+      title: "SIGTERM test",
+      options: [
+        { value: "a", label: "Model A" },
+        { value: "b", label: "Model B" },
+      ],
+      input,
+      output,
+      skipEmitKeypressEvents: true,
+      onTerminateSignal(sig) {
+        terminatedWith = sig;
+        cursorRestoredBeforeSignal = chunks.join("").includes("\x1b[?25h");
+        rawRestoredBeforeSignal = input.isRaw === false;
+      },
+    });
+
+    process.emit("SIGTERM", "SIGTERM");
+    const res = await pickPromise;
+    assert.deepEqual(res, { status: "aborted", reason: "sigterm" });
+    assert.equal(terminatedWith, "SIGTERM", "Standalone SIGTERM must re-deliver SIGTERM");
+    assert.equal(cursorRestoredBeforeSignal, true, "Cursor must be restored before re-raising SIGTERM");
+    assert.equal(rawRestoredBeforeSignal, true, "Raw mode must be restored before re-raising SIGTERM");
+    assert.equal(input.listenerCount("keypress"), 0);
+  }
+
+  // Flow B3: External AbortSignal (used by CLI SIGTERM handler) aborts pickProviderAndModel cleanly
+  {
+    const { input, output, chunks } = createMockTty();
+    const ac = new AbortController();
+    const pickPromise = pickProviderAndModel({
+      catalog,
+      env: { OPENROUTER_API_KEY: "test-key" },
+      activeProviderId: "omlx",
+      activeModel: "Qwen3.6-35B-A3B-4bit",
+      input,
+      output,
+      signal: ac.signal,
+      skipEmitKeypressEvents: true,
+    });
+    // Advance into model step then abort via shutdown signal
+    input.emit("keypress", "\r", { name: "return" });
+    await new Promise((r) => setImmediate(r));
+    ac.abort();
+    const res = await pickPromise;
+    assert.deepEqual(res, { status: "aborted", reason: "signal" });
+    assert.equal(input.isRaw, false);
+    assert.ok(chunks.join("").includes("\x1b[?25h"));
+    assert.equal(input.listenerCount("keypress"), 0);
+  }
+
+  // Flow B4: Real child process receiving SIGTERM while picker is open restores cursor and terminates with SIGTERM
+  {
+    const script = `
+      import { EventEmitter } from "node:events";
+      import { runSelectPicker } from "./src/ui/picker.js";
+      const input = Object.assign(new EventEmitter(), {
+        isTTY: true,
+        isRaw: false,
+        setRawMode(m) { this.isRaw = m; },
+        resume() {},
+        pause() {},
+      });
+      const output = {
+        rows: 24,
+        columns: 80,
+        write(chunk) { process.stdout.write(chunk); },
+      };
+      const p = runSelectPicker({
+        title: "Subprocess SIGTERM",
+        options: [{ value: "a", label: "A" }],
+        input,
+        output,
+        skipEmitKeypressEvents: true,
+      });
+      process.stderr.write("READY\\n");
+      await p;
+      // Keep event loop alive briefly if SIGTERM were swallowed so test would catch it
+      setTimeout(() => process.exit(0), 3000);
+    `;
+    const child = spawn(
+      process.execPath,
+      ["--import", "tsx", "--input-type=module", "-e", script],
+      { cwd: process.cwd(), stdio: ["ignore", "pipe", "pipe"] },
+    );
+    let childStdout = "";
+    let childStderr = "";
+    child.stdout.on("data", (d) => {
+      childStdout += d.toString();
+    });
+    const exitInfo = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
+      (resolve, reject) => {
+        const timeout = setTimeout(() => {
+          child.kill("SIGKILL");
+          reject(new Error("Subprocess ignored SIGTERM while picker was open"));
+        }, 5000);
+        child.stderr.on("data", (d) => {
+          childStderr += d.toString();
+          if (childStderr.includes("READY")) {
+            child.kill("SIGTERM");
+          }
+        });
+        child.once("exit", (code, signal) => {
+          clearTimeout(timeout);
+          resolve({ code, signal });
+        });
+        child.once("error", (err) => {
+          clearTimeout(timeout);
+          reject(err);
+        });
+      },
+    );
+    assert.equal(
+      exitInfo.signal,
+      "SIGTERM",
+      `Child must terminate with SIGTERM, got code=${exitInfo.code} signal=${exitInfo.signal}`,
+    );
+    assert.ok(
+      childStdout.includes("\x1b[?25h"),
+      "Child must restore terminal cursor before exiting on SIGTERM",
+    );
   }
 
   // Flow C: runSelectPicker returns cancelled on Esc + handles wrapped rows in narrow terminals
@@ -3681,6 +3835,140 @@ async function verifyInteractivePickerAndRenderer() {
       chunks.join("").includes(`\x1b[${expectedPhysical}A\r\x1b[J`),
       `Picker clear must move up by physical wrapped rows (${expectedPhysical}), not logical lines (${logicalCount})`,
     );
+  }
+
+  // Flow C2: Wide CJK / Hangul / Emoji / combining-mark display width & narrow redraw accuracy
+  {
+    assert.equal(stringDisplayWidth("模型"), 4);
+    assert.equal(stringDisplayWidth("モデル"), 6);
+    assert.equal(stringDisplayWidth("모델"), 4);
+    assert.equal(stringDisplayWidth("e\u0301"), 1);
+    assert.equal(stringDisplayWidth("ＡＢ"), 4);
+    assert.equal(stringDisplayWidth("🚀"), 2);
+    assert.equal(stringDisplayWidth("❯↑↓×·"), 5);
+    // Odd-column wrap boundary: 9 ASCII + 1 CJK (2 cols) in width 10 must wrap to 2 rows
+    assert.equal(countPhysicalRows(["123456789模"], 10), 2);
+    // Combining marks do not add extra columns
+    assert.equal(countPhysicalRows(["e\u0301".repeat(10)], 10), 1);
+
+    const { input, output, chunks } = createMockTty();
+    output.columns = 20;
+    output.rows = 24;
+    const cjkOptions = [
+      { value: "cn", label: "深度求索大语言模型测试版本" }, // 13 CJK chars = 26 cols (> 20)
+      { value: "jp", label: "日本語モデル表示幅テスト" }, // 12 CJK chars = 24 cols (> 20)
+    ];
+    const p = runSelectPicker({
+      title: "Select model",
+      options: cjkOptions,
+      input,
+      output,
+      skipEmitKeypressEvents: true,
+    });
+    const rendered = renderPickerLines(
+      createPickerState({
+        title: "Select model",
+        options: cjkOptions,
+      }),
+      { columns: 20, rows: 24 },
+    );
+    const widePhysical = countPhysicalRows(rendered, 20);
+    const naiveLengthRows = rendered.reduce(
+      (sum, line) => sum + Math.max(1, Math.ceil(stripVTControlCharacters(line).length / 20)),
+      0,
+    );
+    assert.ok(
+      widePhysical > naiveLengthRows,
+      `Wide CJK labels must count more physical rows (${widePhysical}) than UTF-16 length (${naiveLengthRows})`,
+    );
+    input.emit("keypress", "\x1b", { name: "escape" });
+    assert.deepEqual(await p, { status: "cancelled" });
+    assert.ok(
+      chunks.join("").includes(`\x1b[${widePhysical}A\r\x1b[J`),
+      `Clear must move up by wide-aware physical rows (${widePhysical})`,
+    );
+  }
+
+  // Flow C3: Screen-height budget — picker NEVER exceeds output.rows - 1 even in narrow short terminals
+  {
+    const longOptions = Array.from({ length: 8 }, (_, i) => ({
+      value: `opt-${i}`,
+      label: `provider/very-long-model-identifier-variant-${i}-日本語テスト`,
+      detail: "128k ctx · extra-long-metadata-description",
+    }));
+    const longNotice =
+      "Next turn will send 24 existing history messages to openrouter across provider boundary.";
+
+    const viewports = [
+      { columns: 24, rows: 10 },
+      { columns: 20, rows: 7 },
+      { columns: 16, rows: 5 },
+      { columns: 32, rows: 12 },
+      { columns: 80, rows: 24 },
+    ];
+    for (const vp of viewports) {
+      let s = createPickerState({
+        title: "Select model (openrouter)",
+        subtitle: "8 configured",
+        notice: longNotice,
+        options: longOptions,
+        maxVisible: Math.max(1, Math.min(12, vp.rows - 6)),
+      });
+      for (const step of [0, 3, 7]) {
+        while (s.cursor !== step) {
+          s = reducePickerKey(s, { name: "down" });
+        }
+        const lines = renderPickerLines(s, vp);
+        const rowsUsed = countPhysicalRows(lines, vp.columns);
+        const maxAllowed = Math.max(1, vp.rows - 1);
+        assert.ok(
+          rowsUsed <= maxAllowed,
+          `Viewport ${vp.columns}x${vp.rows} cursor=${step} used ${rowsUsed} rows > max ${maxAllowed}`,
+        );
+        const plain = stripVTControlCharacters(lines.join("\n"));
+        assert.ok(
+          plain.includes("❯"),
+          `Viewport ${vp.columns}x${vp.rows} cursor=${step} must keep selected option visible`,
+        );
+      }
+    }
+
+    // Verify truncateToPhysicalRows handles ANSI + wide chars without leaking escapes or exceeding budget
+    const trunc = truncateToPhysicalRows(
+      "\x1b[36m  ❯ 日本語モデル長いラベルテスト\x1b[39m",
+      14,
+      1,
+    );
+    assert.equal(countPhysicalRows([trunc], 14), 1);
+    assert.ok(stripVTControlCharacters(trunc).endsWith("…"));
+    assert.ok(trunc.endsWith("\x1b[0m"));
+
+    // Interactive navigation in a narrow short TTY (24x9): every clear sequence must stay <= 8 rows
+    const { input, output, chunks } = createMockTty();
+    output.columns = 24;
+    output.rows = 9;
+    const pickP = runSelectPicker({
+      title: "Narrow short TTY",
+      notice: longNotice,
+      options: longOptions,
+      input,
+      output,
+      skipEmitKeypressEvents: true,
+    });
+    input.emit("keypress", "", { name: "down" });
+    input.emit("keypress", "", { name: "down" });
+    input.emit("keypress", "", { name: "down" });
+    input.emit("keypress", "\x1b", { name: "escape" });
+    assert.deepEqual(await pickP, { status: "cancelled" });
+    const clearMatches = [...chunks.join("").matchAll(/\x1b\[(\d+)A\r\x1b\[J/g)];
+    assert.ok(clearMatches.length >= 4, "Expected clear sequence on every redraw and dismissal");
+    for (const m of clearMatches) {
+      const movedUp = Number(m[1]);
+      assert.ok(
+        movedUp <= output.rows - 1,
+        `Clear moved up ${movedUp} rows which exceeds viewport limit ${output.rows - 1}`,
+      );
+    }
   }
 
   // Flow D: TerminalController TTY lifecycle — readLine -> picker handoff -> readLine -> EOF resolves cleanly

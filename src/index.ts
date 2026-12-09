@@ -239,8 +239,18 @@ async function main() {
 
   attachSession(activeSession, { showRecap: resumed });
 
+  const shutdownController = new AbortController();
+  let shutdownSignal: NodeJS.Signals | null = null;
+  const onSigTerm = () => {
+    shutdownSignal = "SIGTERM";
+    shutdownController.abort();
+    activeSession.cancel();
+    terminal.close();
+  };
+  process.once("SIGTERM", onSigTerm);
+
   try {
-    while (true) {
+    while (!shutdownController.signal.aborted) {
       const promptRecord = activeSession.getRecord();
       const rawInput = await terminal.readLine(
         renderer.promptLabel({
@@ -516,8 +526,15 @@ async function main() {
             activeModel: record.model,
             input,
             output,
+            signal: shutdownController.signal,
           }),
         );
+        if (
+          shutdownController.signal.aborted ||
+          (picked.status === "aborted" && picked.reason === "sigterm")
+        ) {
+          break;
+        }
         if (picked.status === "confirmed") {
           try {
             const updated = activeSession.setModel(picked.value);
@@ -574,12 +591,22 @@ async function main() {
             historyMessageCount: record.messageCount,
             input,
             output,
+            signal: shutdownController.signal,
           }),
         );
-        if (choice) {
+        if (
+          shutdownController.signal.aborted ||
+          (choice.status === "aborted" && choice.reason === "sigterm")
+        ) {
+          break;
+        }
+        if (choice.status === "confirmed") {
           try {
-            const next = createProviderById(choice.providerId, process.env);
-            const updated = activeSession.setProvider(next.provider, choice.model);
+            const next = createProviderById(choice.value.providerId, process.env);
+            const updated = activeSession.setProvider(
+              next.provider,
+              choice.value.model,
+            );
             renderer.renderInfo(
               `Switched → ${updated.providerId}:${updated.model} (kept ${updated.messageCount} history messages)`,
             );
@@ -649,9 +676,14 @@ async function main() {
       renderer.renderTurnSeparator();
     }
   } finally {
+    process.off("SIGTERM", onSigTerm);
     detachSession();
     terminal.close();
     await manager.close();
+  }
+
+  if (shutdownSignal) {
+    process.kill(process.pid, shutdownSignal);
   }
 }
 

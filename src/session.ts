@@ -210,6 +210,15 @@ export class AgentSession {
   }
 
   /**
+   * Whether *this* in-memory `AgentSession` instance currently owns an
+   * in-flight turn or compaction (as opposed to having loaded a snapshot whose
+   * `status` was `"running"` in another process).
+   */
+  get hasActiveRun(): boolean {
+    return this.activeRunToken !== null;
+  }
+
+  /**
    * Returns whether this session's current `(provider, model)` pair is permitted
    * by the active `ModelCatalog` (always `true` when no catalog is configured).
    */
@@ -889,6 +898,11 @@ export class AgentSession {
 
   private assertIdle(): void {
     if (this.status === "running") {
+      if (!this.hasActiveRun) {
+        throw new Error(
+          `Session "${this.id}" is already running a turn in another process. Run /resume ${this.id} to refresh once it finishes.`,
+        );
+      }
       throw new Error(
         `Session "${this.id}" is already running a turn. Cancel or wait for it to finish.`,
       );
@@ -1113,16 +1127,18 @@ export class SessionManager {
     const cached = this.liveSessions.get(resolvedId);
     if (cached) {
       if (!options?.reload) return cached;
-      if (cached.isRunning) {
+      if (cached.hasActiveRun) {
         throw new Error(
           `Cannot reload running session "${resolvedId}". Cancel or wait for it to finish.`,
         );
       }
-      this.liveSessions.delete(resolvedId);
     }
 
     const persisted = this.store.getSession(resolvedId);
-    if (!persisted) return null;
+    if (!persisted) {
+      this.liveSessions.delete(resolvedId);
+      return null;
+    }
 
     let provider: LLMProvider;
     try {
@@ -1145,9 +1161,15 @@ export class SessionManager {
     if (!resolvedId) return false;
 
     const cached = this.liveSessions.get(resolvedId);
-    if (cached?.isRunning) {
+    if (cached?.hasActiveRun) {
       throw new Error(
         `Cannot delete running session "${resolvedId}". Cancel it first.`,
+      );
+    }
+    const persisted = this.store.getSession(resolvedId);
+    if (persisted?.record.status === "running") {
+      throw new Error(
+        `Cannot delete running session "${resolvedId}". Cancel or wait for it to finish.`,
       );
     }
 
