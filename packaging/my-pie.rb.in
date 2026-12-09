@@ -1,0 +1,29 @@
+class MyPie < Formula
+  desc "Terminal coding agent with persistent sessions"
+  homepage "https://github.com/web-dev-sayantan/my-pie"
+  url "https://github.com/web-dev-sayantan/my-pie/releases/download/v@VERSION@/my-pie-@VERSION@.tar.gz"
+  sha256 "@SHA256@"
+  license "MIT"
+
+  depends_on arch: :arm64
+  depends_on macos: :sequoia
+  depends_on "node@26"
+
+  def install
+    libexec.install "dist", "models.json", "node_modules", "package.json"
+    pkgshare.install ".env.example"
+
+    node = Formula["node@26"].opt_bin/"node"
+    bin.mkpath
+    launcher = bin/"my-pie"
+    launcher.write <<~SH
+      #!/bin/sh
+      exec "#{node}" "#{libexec}/dist/index.js" "$@"
+    SH
+    launcher.chmod 0555
+  end
+
+  test do
+    assert_match "Usage: my-pie [options]", shell_output("#{bin}/my-pie --help")
+  end
+end

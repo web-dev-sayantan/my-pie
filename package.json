@@ -2,10 +2,13 @@
   "name": "my-pie",
   "version": "0.1.0",
   "private": true,
+  "license": "MIT",
   "type": "module",
   "scripts": {
     "start": "tsx src/index.ts",
     "dev": "tsx watch src/index.ts",
+    "build": "tsc",
+    "package:homebrew": "bash scripts/package-homebrew.sh",
     "typecheck": "tsc --noEmit",
     "test:loop": "node --import tsx src/verify.ts",
     "check": "tsc --noEmit && node --import tsx src/verify.ts"
