@@ -1,16 +1,25 @@
 import "dotenv/config";
 import path from "node:path";
-import readline from "node:readline/promises";
 import { stdin as input, stdout as output } from "node:process";
 import { DEFAULT_COMPACT_THRESHOLD, parseCompactArgs } from "./context.js";
 import {
-  createProviderById,
-  resolveInitialProvider,
-} from "./providers/registry.js";
+  getAllowedModels,
+  getProviderAvailability,
+  getProviderEntry,
+  loadModelCatalog,
+  resolveStartupSelection,
+  type ModelCatalog,
+} from "./model-catalog.js";
+import { createProviderById } from "./providers/registry.js";
 import { AgentSession, SessionManager } from "./session.js";
 import { SqliteSessionStore, defaultSessionDbPath } from "./store.js";
 import { createChalkRenderer } from "./ui/chalk-renderer.js";
+import {
+  pickModelForProvider,
+  pickProviderAndModel,
+} from "./ui/picker.js";
 import type { Renderer } from "./ui/renderer.js";
+import { TerminalController } from "./ui/terminal.js";
 
 const DEFAULT_TURN_TIMEOUT_MS = Number(process.env.TURN_TIMEOUT_MS) || 120_000;
 const ENV_CONTEXT_WINDOW = Number(process.env.CONTEXT_WINDOW) || undefined;
@@ -22,6 +31,7 @@ interface CliOptions {
   continueLatest: boolean;
   cwd?: string;
   dbPath?: string;
+  configPath?: string;
   help: boolean;
 }
 
@@ -60,6 +70,14 @@ function parseCliArgs(argv: string[]): CliOptions {
       const value = arg.slice("--db=".length).trim();
       if (!value) throw new Error("Missing database path in --db=<path>");
       opts.dbPath = value;
+    } else if (arg === "--config") {
+      const value = argv[++i];
+      if (!value) throw new Error("Missing config path after --config");
+      opts.configPath = value;
+    } else if (arg.startsWith("--config=")) {
+      const value = arg.slice("--config=".length).trim();
+      if (!value) throw new Error("Missing config path in --config=<path>");
+      opts.configPath = value;
     } else {
       throw new Error(`Unknown CLI argument: ${arg}`);
     }
@@ -70,13 +88,14 @@ function parseCliArgs(argv: string[]): CliOptions {
 function printUsage(): void {
   output.write(
     [
-      "Usage: pnpm start [options]",
+      "Usage: my-pie [options]",
       "",
       "Options:",
       "  -r, --resume <id>   Resume a saved session by full ID or unique prefix",
       "  -c, --continue      Resume the most recently updated session",
       "  --cwd <dir>         Working directory for a new session (default: cwd)",
       "  --db <path>         SQLite session database path (default: ~/.my-pie/sessions.db)",
+      "  --config <path>     Model catalog config path (default: bundled models.json)",
       "  -h, --help          Show this help message",
       "",
     ].join("\n"),
@@ -100,6 +119,17 @@ async function main() {
     return;
   }
 
+  let catalog: ModelCatalog;
+  try {
+    catalog = loadModelCatalog({
+      configPath: cli.configPath,
+      env: process.env,
+    });
+  } catch (err) {
+    renderer.renderError(err instanceof Error ? err.message : String(err));
+    process.exit(1);
+  }
+
   const dbPath = cli.dbPath ?? defaultSessionDbPath(process.env);
   const store = new SqliteSessionStore(dbPath);
   const manager = new SessionManager({
@@ -107,6 +137,7 @@ async function main() {
     defaultTurnTimeoutMs: DEFAULT_TURN_TIMEOUT_MS,
     defaultCompactThreshold: COMPACT_THRESHOLD,
     defaultContextWindowOverride: ENV_CONTEXT_WINDOW,
+    modelCatalog: catalog,
     env: process.env,
   });
 
@@ -137,10 +168,10 @@ async function main() {
         activeSession = found;
         resumed = true;
       } else {
-        activeSession = await createInitialSession(manager, cli.cwd);
+        activeSession = createInitialSession(manager, catalog, cli.cwd);
       }
     } else {
-      activeSession = await createInitialSession(manager, cli.cwd);
+      activeSession = createInitialSession(manager, catalog, cli.cwd);
     }
   } catch (err) {
     await manager.close();
@@ -148,7 +179,9 @@ async function main() {
     process.exit(1);
   }
 
-  const rl = readline.createInterface({ input, output });
+  const terminal = new TerminalController(input, output, {
+    onInterrupt: () => activeSession.cancel(),
+  });
   let unsubscribe: (() => void) | undefined;
 
   const detachSession = () => {
@@ -193,23 +226,29 @@ async function main() {
     if (options.showRecap) {
       renderResumeRecap(renderer, activeSession);
     }
-  };
-
-  rl.on("SIGINT", () => {
-    if (activeSession.cancel()) {
-      return;
+    if (activeSession.providerUnavailableReason) {
+      renderer.renderInfo(
+        `Saved provider "${record.providerId}" is currently unavailable (${activeSession.providerUnavailableReason}). Run /use to switch before sending a message.`,
+      );
+    } else if (!activeSession.isCurrentModelAllowed()) {
+      renderer.renderInfo(
+        `Saved model "${record.providerId}:${record.model}" is not enabled in models.json. Run /use or /model to switch before sending a message.`,
+      );
     }
-    rl.close();
-  });
+  };
 
   attachSession(activeSession, { showRecap: resumed });
 
   try {
     while (true) {
-      let rawInput: string;
-      try {
-        rawInput = await rl.question(renderer.promptLabel());
-      } catch {
+      const promptRecord = activeSession.getRecord();
+      const rawInput = await terminal.readLine(
+        renderer.promptLabel({
+          providerId: promptRecord.providerId,
+          model: promptRecord.model,
+        }),
+      );
+      if (rawInput === null) {
         // readline closed (Ctrl+C at idle prompt or Ctrl+D)
         break;
       }
@@ -235,13 +274,15 @@ async function main() {
           ? path.resolve(current.cwd, cwdArg)
           : current.cwd;
         try {
-          const next = manager.createSession({
-            providerId: current.providerId,
-            model: current.model,
-            cwd: nextCwd,
-            promptCaching: current.promptCaching,
-            contextWindowOverride: current.contextWindowOverride,
-          });
+          const next = activeSession.isCurrentModelAllowed()
+            ? manager.createSession({
+                providerId: current.providerId,
+                model: current.model,
+                cwd: nextCwd,
+                promptCaching: current.promptCaching,
+                contextWindowOverride: current.contextWindowOverride,
+              })
+            : createInitialSession(manager, catalog, nextCwd);
           attachSession(next);
         } catch (err) {
           renderer.renderError(
@@ -258,7 +299,7 @@ async function main() {
           continue;
         }
         try {
-          const found = manager.getSession(arg);
+          const found = manager.getSession(arg, { reload: true });
           if (!found) {
             renderer.renderError(`Session "${arg}" not found.`);
             continue;
@@ -286,19 +327,31 @@ async function main() {
       }
 
       if (userInput === "/clear") {
-        activeSession.clear();
-        renderer.renderInfo("Conversation cleared.");
+        try {
+          activeSession.clear();
+          renderer.renderInfo("Conversation cleared.");
+        } catch (err) {
+          renderer.renderError(
+            err instanceof Error ? err.message : String(err),
+          );
+        }
         continue;
       }
 
       if (userInput === "/restore") {
-        const { restored: didRestore, messageCount } =
-          activeSession.restoreLastCompaction();
-        if (!didRestore) {
-          renderer.renderInfo("No compaction snapshot available to restore.");
-        } else {
-          renderer.renderInfo(
-            `Restored pre-compaction history (${messageCount} messages).`,
+        try {
+          const { restored: didRestore, messageCount } =
+            activeSession.restoreLastCompaction();
+          if (!didRestore) {
+            renderer.renderInfo("No compaction snapshot available to restore.");
+          } else {
+            renderer.renderInfo(
+              `Restored pre-compaction history (${messageCount} messages).`,
+            );
+          }
+        } catch (err) {
+          renderer.renderError(
+            err instanceof Error ? err.message : String(err),
           );
         }
         continue;
@@ -306,18 +359,24 @@ async function main() {
 
       if (userInput === "/context" || userInput.startsWith("/context ")) {
         const arg = userInput.slice("/context".length).trim();
-        if (arg) {
-          const parsed = Number(arg);
-          if (!Number.isFinite(parsed) || parsed < 1024) {
-            renderer.renderError("Usage: /context [window_tokens >= 1024]");
-            continue;
+        try {
+          if (arg) {
+            const parsed = Number(arg);
+            if (!Number.isFinite(parsed) || parsed < 1024) {
+              renderer.renderError("Usage: /context [window_tokens >= 1024]");
+              continue;
+            }
+            activeSession.setContextWindow(parsed);
           }
-          activeSession.setContextWindow(parsed);
+          renderer.renderContext(
+            activeSession.getContextBreakdown(),
+            activeSession.compactionThreshold,
+          );
+        } catch (err) {
+          renderer.renderError(
+            err instanceof Error ? err.message : String(err),
+          );
         }
-        renderer.renderContext(
-          activeSession.getContextBreakdown(),
-          activeSession.compactionThreshold,
-        );
         continue;
       }
 
@@ -357,37 +416,178 @@ async function main() {
         const arg = userInput.split(/\s+/)[1]?.toLowerCase();
         const current = activeSession.getRecord().promptCaching;
         const next = arg === "on" ? true : arg === "off" ? false : !current;
-        activeSession.setPromptCaching(next);
-        renderer.renderInfo(`Prompt caching: ${next ? "on" : "off"}`);
+        try {
+          activeSession.setPromptCaching(next);
+          renderer.renderInfo(`Prompt caching: ${next ? "on" : "off"}`);
+        } catch (err) {
+          renderer.renderError(
+            err instanceof Error ? err.message : String(err),
+          );
+        }
         continue;
       }
 
-      if (userInput === "/models") {
+      if (userInput === "/models" || userInput.startsWith("/models ")) {
+        const rawArgs = userInput.slice("/models".length).trim();
+        const parts = rawArgs ? rawArgs.split(/\s+/) : [];
+        let showAll = false;
+        const filterTokens: string[] = [];
+        for (const part of parts) {
+          if (part === "--all" || part === "-a") {
+            showAll = true;
+          } else {
+            filterTokens.push(part);
+          }
+        }
+        const filter = filterTokens.join(" ") || undefined;
+
         const record = activeSession.getRecord();
+        const allowedModels = getAllowedModels(catalog, record.providerId);
+        const allowedIds = new Set(allowedModels.map((m) => m.id));
         try {
-          const models = await activeSession.listModels();
+          const models = await activeSession.listModels({
+            signal: AbortSignal.timeout(10_000),
+          });
           if (!models) {
             renderer.renderInfo(
-              `Provider "${record.providerId}" does not support /models.`,
+              `Provider "${record.providerId}" does not support live /models discovery.`,
             );
+            if (allowedModels.length > 0) {
+              renderer.renderModels(
+                record.providerId,
+                allowedModels.map((m) => m.id),
+                record.model,
+                {
+                  allowedModelIds: allowedIds,
+                  source: "configured",
+                  filter,
+                  showAll,
+                },
+              );
+            }
             continue;
           }
-          renderer.renderModels(record.providerId, models, record.model);
+          renderer.renderModels(record.providerId, models, record.model, {
+            allowedModelIds: allowedIds,
+            source: "live",
+            filter,
+            showAll,
+          });
         } catch (err) {
           renderer.renderError(
-            `Failed to list models: ${err instanceof Error ? err.message : String(err)}`,
+            `Failed to list live models: ${err instanceof Error ? err.message : String(err)}`,
           );
+          if (allowedModels.length > 0) {
+            renderer.renderModels(
+              record.providerId,
+              allowedModels.map((m) => m.id),
+              record.model,
+              {
+                allowedModelIds: allowedIds,
+                source: "configured",
+                filter,
+                showAll,
+              },
+            );
+          }
+        }
+        continue;
+      }
+
+      if (userInput === "/model") {
+        const record = activeSession.getRecord();
+        const allowedModels = getAllowedModels(catalog, record.providerId);
+        if (allowedModels.length === 0) {
+          renderer.renderError(
+            `Provider "${record.providerId}" has no enabled models in models.json. Use /use to select an enabled provider.`,
+          );
+          continue;
+        }
+        if (!terminal.isInteractive) {
+          renderer.renderInfo(
+            `Usage: /model <name> (allowed for ${record.providerId}: ${allowedModels.map((m) => m.id).join(", ")})`,
+          );
+          continue;
+        }
+        const picked = await terminal.withExclusiveInput(() =>
+          pickModelForProvider({
+            catalog,
+            providerId: record.providerId,
+            activeModel: record.model,
+            input,
+            output,
+          }),
+        );
+        if (picked.status === "confirmed") {
+          try {
+            const updated = activeSession.setModel(picked.value);
+            renderer.renderInfo(
+              `Switched model → ${updated.providerId}:${updated.model}`,
+            );
+          } catch (err) {
+            renderer.renderError(
+              err instanceof Error ? err.message : String(err),
+            );
+          }
         }
         continue;
       }
 
       if (userInput.startsWith("/model ")) {
         const nextModel = userInput.slice("/model ".length).trim();
-        if (nextModel) {
+        if (!nextModel) {
+          renderer.renderInfo("Usage: /model [name]");
+          continue;
+        }
+        try {
           const updated = activeSession.setModel(nextModel);
           renderer.renderInfo(
             `Switched model → ${updated.providerId}:${updated.model}`,
           );
+        } catch (err) {
+          renderer.renderError(
+            err instanceof Error ? err.message : String(err),
+          );
+        }
+        continue;
+      }
+
+      if (userInput === "/use") {
+        const record = activeSession.getRecord();
+        if (!terminal.isInteractive) {
+          const summary = getProviderAvailability(catalog, process.env)
+            .map((p) => {
+              const models = p.models.map((m) => m.id).join(", ");
+              const status = p.available ? "" : ` (${p.unavailableReason})`;
+              return `${p.id}${status}: ${models}`;
+            })
+            .join(" | ");
+          renderer.renderInfo(`Usage: /use <provider> [model] — ${summary}`);
+          continue;
+        }
+        const choice = await terminal.withExclusiveInput(() =>
+          pickProviderAndModel({
+            catalog,
+            env: process.env,
+            activeProviderId: record.providerId,
+            activeModel: record.model,
+            historyMessageCount: record.messageCount,
+            input,
+            output,
+          }),
+        );
+        if (choice) {
+          try {
+            const next = createProviderById(choice.providerId, process.env);
+            const updated = activeSession.setProvider(next.provider, choice.model);
+            renderer.renderInfo(
+              `Switched → ${updated.providerId}:${updated.model} (kept ${updated.messageCount} history messages)`,
+            );
+          } catch (err) {
+            renderer.renderError(
+              err instanceof Error ? err.message : String(err),
+            );
+          }
         }
         continue;
       }
@@ -395,22 +595,28 @@ async function main() {
       if (userInput.startsWith("/use ")) {
         const [, nextProviderId, nextModel] = userInput.split(/\s+/);
         if (!nextProviderId) {
-          renderer.renderInfo(
-            "Usage: /use <anthropic|openrouter|openai|omlx|ollama> [model]",
-          );
+          const allowed = getProviderAvailability(catalog, process.env)
+            .map((p) => p.id)
+            .join("|");
+          renderer.renderInfo(`Usage: /use <${allowed}> [model]`);
           continue;
         }
         try {
-          const next = createProviderById(nextProviderId, process.env);
-          let resolvedModel = nextModel ?? next.defaultModel;
-          if (!nextModel && resolvedModel === "default" && next.provider.listModels) {
-            try {
-              const available = await next.provider.listModels();
-              if (available[0]) resolvedModel = available[0];
-            } catch {
-              // Keep "default" if the local server isn't reachable yet
-            }
+          const providerEntry = getProviderEntry(catalog, nextProviderId);
+          if (!providerEntry) {
+            const allowed = getProviderAvailability(catalog, process.env)
+              .map((p) => p.id)
+              .join(", ");
+            throw new Error(
+              `Provider "${nextProviderId}" is not enabled in models.json. Allowed providers: ${allowed}`,
+            );
           }
+          const resolvedModel =
+            nextModel ??
+            (catalog.default?.provider === providerEntry.id
+              ? catalog.default.model
+              : providerEntry.models[0]!.id);
+          const next = createProviderById(providerEntry.id, process.env);
           const updated = activeSession.setProvider(next.provider, resolvedModel);
           renderer.renderInfo(
             `Switched → ${updated.providerId}:${updated.model} (kept ${updated.messageCount} history messages)`,
@@ -423,49 +629,42 @@ async function main() {
         continue;
       }
 
-      const outcome = await activeSession.sendMessage(userInput);
-      if (!outcome.ok) {
-        if (outcome.aborted) {
-          renderer.renderInfo("Turn cancelled (history rolled back).");
-        } else if (outcome.timedOut) {
-          renderer.renderError(
-            `Model turn timed out after ${Math.round(DEFAULT_TURN_TIMEOUT_MS / 1000)}s (history rolled back).`,
-          );
-        } else {
-          renderer.renderError(`${outcome.error} (history rolled back)`);
+      try {
+        const outcome = await activeSession.sendMessage(userInput);
+        if (!outcome.ok) {
+          if (outcome.aborted) {
+            renderer.renderInfo("Turn cancelled (history rolled back).");
+          } else if (outcome.timedOut) {
+            renderer.renderError(
+              `Model turn timed out after ${Math.round(DEFAULT_TURN_TIMEOUT_MS / 1000)}s (history rolled back).`,
+            );
+          } else {
+            renderer.renderError(`${outcome.error} (history rolled back)`);
+          }
         }
+      } catch (err) {
+        renderer.renderError(err instanceof Error ? err.message : String(err));
       }
 
       renderer.renderTurnSeparator();
     }
   } finally {
     detachSession();
-    rl.close();
+    terminal.close();
     await manager.close();
   }
 }
 
-async function createInitialSession(
+function createInitialSession(
   manager: SessionManager,
+  catalog: ModelCatalog,
   cwd?: string,
-): Promise<AgentSession> {
-  const resolved = resolveInitialProvider(process.env);
-  let model = resolved.model;
-
-  if (model === "default" && resolved.provider.listModels) {
-    try {
-      const available = await resolved.provider.listModels();
-      if (available[0]) {
-        model = available[0];
-      }
-    } catch {
-      // Server may not be running yet; keep "default" and let the user inspect with /models
-    }
-  }
+): AgentSession {
+  const resolved = resolveStartupSelection(catalog, process.env);
 
   return manager.createSession({
     provider: resolved.provider,
-    model,
+    model: resolved.model,
     cwd: cwd ?? process.cwd(),
     promptCaching: true,
   });
