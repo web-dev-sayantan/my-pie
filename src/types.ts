@@ -202,7 +202,7 @@ export interface LLMProvider {
     request: ModelTurnRequest,
   ): AsyncGenerator<ProviderStreamEvent, void, void>;
   /** Optional model discovery (e.g. GET /v1/models on oMLX / OpenRouter / OpenAI / Anthropic). */
-  listModels?: () => Promise<string[]>;
+  listModels?: (options?: { signal?: AbortSignal }) => Promise<string[]>;
 }
 
 /**

@@ -179,9 +179,16 @@ export function createAnthropicProvider(
   return {
     id: options.id ?? "anthropic",
 
-    async listModels(): Promise<string[]> {
-      const page = await client.models.list();
-      return page.data.map((m) => m.id);
+    async listModels(listOptions?: { signal?: AbortSignal }): Promise<string[]> {
+      const ids: string[] = [];
+      const page = client.models.list(
+        undefined,
+        listOptions?.signal ? { signal: listOptions.signal } : undefined,
+      );
+      for await (const model of page) {
+        ids.push(model.id);
+      }
+      return ids;
     },
 
     async *streamTurn(

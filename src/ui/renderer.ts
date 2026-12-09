@@ -18,11 +18,28 @@ export interface BannerInfo {
  * Swap `createChalkRenderer()` for a richer TUI (e.g., Ink), a desktop/web bridge,
  * or a silent test sink without touching `src/loop.ts`, `src/session.ts`, or `src/index.ts`.
  */
+export interface PromptContext {
+  providerId: string;
+  model: string;
+}
+
+export interface RenderModelsOptions {
+  allowedModelIds?: ReadonlySet<string>;
+  source?: "live" | "configured";
+  filter?: string;
+  showAll?: boolean;
+}
+
 export interface Renderer {
-  promptLabel(): string;
+  promptLabel(context?: PromptContext): string;
   renderBanner(info: BannerInfo): void;
   renderEvent(event: LoopEvent): void;
-  renderModels(providerId: string, models: string[], activeModel: string): void;
+  renderModels(
+    providerId: string,
+    models: string[],
+    activeModel: string,
+    options?: RenderModelsOptions,
+  ): void;
   renderSessions(sessions: SessionRecord[], activeSessionId?: string): void;
   renderContext(info: ContextBreakdown, thresholdRatio: number): void;
   renderInfo(message: string): void;

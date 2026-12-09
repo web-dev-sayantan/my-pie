@@ -249,8 +249,10 @@ export function createOpenAICompatibleProvider(
   return {
     id: options.id,
 
-    async listModels(): Promise<string[]> {
-      const page = await client.models.list();
+    async listModels(listOptions?: { signal?: AbortSignal }): Promise<string[]> {
+      const page = await client.models.list(
+        listOptions?.signal ? { signal: listOptions.signal } : undefined,
+      );
       return page.data.map((m) => m.id).sort();
     },
 

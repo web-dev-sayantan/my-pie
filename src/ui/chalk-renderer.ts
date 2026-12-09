@@ -4,7 +4,12 @@ import { createMarkdownStreamer, render } from "markdansi";
 import type { ContextBreakdown } from "../context.js";
 import type { SessionRecord } from "../store.js";
 import type { ContextSnapshot, LoopEvent, TokenUsage } from "../types.js";
-import type { BannerInfo, Renderer } from "./renderer.js";
+import type {
+  BannerInfo,
+  PromptContext,
+  RenderModelsOptions,
+  Renderer,
+} from "./renderer.js";
 
 export interface WritableOutput {
   readonly isTTY?: boolean;
@@ -158,8 +163,10 @@ export function createChalkRenderer(
   };
 
   return {
-    promptLabel(): string {
-      return `${chalk.bold.cyan("you")} ${chalk.dim("›")} `;
+    promptLabel(context?: PromptContext): string {
+      const base = `${chalk.bold.cyan("you")} ${chalk.dim("›")} `;
+      if (!context) return base;
+      return `${chalk.dim(`${context.providerId}:${context.model}`)}\n${base}`;
     },
 
     renderBanner(info: BannerInfo): void {
@@ -187,7 +194,7 @@ export function createChalkRenderer(
       writeLine(
         out,
         chalk.dim(
-          "Commands: /sessions · /new [cwd] · /resume <id> · /title <text> · /use <provider> [model] · /models · /model <name> · /context [size] · /compact [--summarize] · /restore · /cache on|off · /clear · /exit",
+          "Commands: /sessions · /new [cwd] · /resume <id> · /title <text> · /use [provider] [model] · /model [name] · /models [--all|filter] · /context [size] · /compact [--summarize] · /restore · /cache on|off · /clear · /exit",
         ),
       );
       writeLine(out, chalk.dim("─".repeat(72)));
@@ -294,6 +301,7 @@ export function createChalkRenderer(
       providerId: string,
       models: string[],
       activeModel: string,
+      options?: RenderModelsOptions,
     ): void {
       flushStreamLine();
       if (models.length === 0) {
@@ -301,20 +309,83 @@ export function createChalkRenderer(
         return;
       }
 
-      const limit = 30;
-      writeLine(
-        out,
-        `\n${chalk.bold(`Available models on ${providerId}`)} ${chalk.dim(`(${models.length} total)`)}`,
-      );
-      for (const id of models.slice(0, limit)) {
-        if (id === activeModel) {
-          writeLine(out, `  ${chalk.green("●")} ${chalk.bold.white(id)}`);
+      const allowedModelIds = options?.allowedModelIds;
+      const source = options?.source ?? "live";
+      const filter = options?.filter?.trim();
+      const showAll = Boolean(options?.showAll || filter);
+
+      const matched = filter
+        ? (() => {
+            const tokens = filter.toLowerCase().split(/\s+/).filter(Boolean);
+            return models.filter((id) => {
+              const lower = id.toLowerCase();
+              return tokens.every((tok) => lower.includes(tok));
+            });
+          })()
+        : models;
+
+      if (matched.length === 0) {
+        this.renderInfo(`No models matching "${filter}" on ${providerId}.`);
+        return;
+      }
+
+      // Pin configured/allowed models to the top when a provider returns hundreds
+      // (e.g. OpenRouter) so exact allowed IDs are always immediately visible.
+      const ordered = allowedModelIds
+        ? [
+            ...matched.filter((id) => allowedModelIds.has(id)),
+            ...matched.filter((id) => !allowedModelIds.has(id)),
+          ]
+        : matched;
+
+      const limit = showAll ? ordered.length : 30;
+      const allowedCount = allowedModelIds
+        ? models.filter((id) => allowedModelIds.has(id)).length
+        : undefined;
+
+      let summary: string;
+      if (source === "configured") {
+        summary = `${models.length} configured in models.json`;
+      } else if (allowedCount !== undefined) {
+        summary = `${models.length} live · ${allowedCount} enabled in models.json`;
+      } else {
+        summary = `${models.length} total`;
+      }
+      if (filter) {
+        summary += ` · ${matched.length} matching "${filter}"`;
+      }
+
+      const heading =
+        source === "configured"
+          ? `Configured models on ${providerId}`
+          : `Available models on ${providerId}`;
+
+      writeLine(out, `\n${chalk.bold(heading)} ${chalk.dim(`(${summary})`)}`);
+      for (const id of ordered.slice(0, limit)) {
+        const isActive = id === activeModel;
+        const isAllowed = allowedModelIds ? allowedModelIds.has(id) : true;
+        if (isActive) {
+          const tag =
+            allowedModelIds && !isAllowed
+              ? ` ${chalk.yellow("[active · not in models.json]")}`
+              : ` ${chalk.green("[active]")}`;
+          writeLine(out, `  ${chalk.green("●")} ${chalk.bold.white(id)}${tag}`);
+        } else if (allowedModelIds && isAllowed) {
+          writeLine(
+            out,
+            `  ${chalk.cyan("◆")} ${chalk.white(id)} ${chalk.cyan("[enabled]")}`,
+          );
         } else {
-          writeLine(out, `  ${chalk.dim("○")} ${id}`);
+          writeLine(out, `  ${chalk.dim("○")} ${chalk.dim(id)}`);
         }
       }
-      if (models.length > limit) {
-        writeLine(out, chalk.dim(`  … and ${models.length - limit} more`));
+      if (ordered.length > limit) {
+        writeLine(
+          out,
+          chalk.dim(
+            `  … and ${ordered.length - limit} more (use /models --all or /models <filter>)`,
+          ),
+        );
       }
       writeLine(out);
     },
