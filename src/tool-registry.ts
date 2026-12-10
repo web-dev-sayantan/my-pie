@@ -1,9 +1,13 @@
 import { z } from "zod";
 import { createCoreTools, defineTool, toToolJsonSchema } from "./tools.js";
-import type { ToolDefinition } from "./types.js";
+import type {
+  ExecutableToolDefinition,
+  RoutedToolDefinition,
+  ToolDefinition,
+} from "./types.js";
 
 interface DeferredEntry {
-  tool: ToolDefinition<any>;
+  tool: ExecutableToolDefinition<any>;
   category: string;
 }
 
@@ -16,19 +20,19 @@ interface DeferredEntry {
  *   provider prompt caches stay 100% intact when the model discovers tools.
  *
  * Notice: `src/loop.ts` doesn't need any special logic for deferred tools —
- * `tool_search` and `tool_call` are ordinary `ToolDefinition`s.
+ * The dispatcher uses a generic route to resolve `tool_call`.
  */
 export class ToolRegistry {
-  private readonly eagerTools: ToolDefinition<any>[] = [];
+  private readonly eagerTools: ExecutableToolDefinition<any>[] = [];
   private readonly deferredEntries = new Map<string, DeferredEntry>();
 
-  eager(tool: ToolDefinition<any>): this {
+  eager(tool: ExecutableToolDefinition<any>): this {
     this.assertUniqueName(tool.name);
     this.eagerTools.push(tool);
     return this;
   }
 
-  deferred(tool: ToolDefinition<any>, category = "general"): this {
+  deferred(tool: ExecutableToolDefinition<any>, category = "general"): this {
     this.assertUniqueName(tool.name);
     this.deferredEntries.set(tool.name, { tool, category });
     return this;
@@ -80,6 +84,7 @@ export class ToolRegistry {
 
     const toolSearch = defineTool({
       name: "tool_search",
+      access: "read",
       description:
         "Search deferred tools by keyword, category, or exact name (or pass '*' to list all) and return their descriptions and JSON input schemas.",
       inputSchema: z.object({
@@ -120,18 +125,19 @@ export class ToolRegistry {
       },
     });
 
-    const toolCall = defineTool({
+    const toolCallSchema = z.object({
+      name: z.string().describe("Exact name of the deferred tool to invoke"),
+      arguments: z
+        .record(z.string(), z.unknown())
+        .default({})
+        .describe("JSON arguments object matching the deferred tool's schema"),
+    });
+    const toolCall: RoutedToolDefinition<z.output<typeof toolCallSchema>> = {
       name: "tool_call",
       description:
         "Invoke a deferred tool by exact name. Call `tool_search` first if you need its argument schema.",
-      inputSchema: z.object({
-        name: z.string().describe("Exact name of the deferred tool to invoke"),
-        arguments: z
-          .record(z.string(), z.unknown())
-          .default({})
-          .describe("JSON arguments object matching the deferred tool's schema"),
-      }),
-      execute: async ({ name, arguments: rawArgs }, ctx) => {
+      inputSchema: toolCallSchema,
+      resolve: ({ name, arguments: rawArgs }) => {
         const entry = this.deferredEntries.get(name);
         if (!entry) {
           throw new Error(
@@ -139,16 +145,9 @@ export class ToolRegistry {
           );
         }
 
-        const parsed = entry.tool.inputSchema.safeParse(rawArgs);
-        if (!parsed.success) {
-          throw new Error(
-            `Invalid arguments for deferred tool "${name}": ${parsed.error.message}`,
-          );
-        }
-
-        return entry.tool.execute(parsed.data, ctx);
+        return { tool: entry.tool, input: rawArgs };
       },
-    });
+    };
 
     return [...this.eagerTools, toolSearch, toolCall];
   }

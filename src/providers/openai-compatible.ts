@@ -6,13 +6,14 @@ import type {
   ChatCompletionTool,
 } from "openai/resources/chat/completions";
 import { toToolJsonSchema } from "../tools.js";
+import { normalizeStreamTimeouts } from "./stream-timeouts.js";
 import {
   formatToolOutputText,
+  TOKEN_USAGE_FIELDS,
   type ImageMediaType,
   type LLMProvider,
   type Message,
   type ModelTurnRequest,
-  type ProviderStreamEvent,
   type StopReason,
   type TokenUsage,
   type ToolCall,
@@ -36,15 +37,18 @@ export interface BuildOpenAIRequestOptions {
    * OpenAI / DeepSeek / Grok cache prefixes automatically without breakpoints.
    */
   explicitCacheControl?: boolean;
+  useMaxCompletionTokens?: boolean;
 }
 
 function mapFinishReason(
   reason: string | null | undefined,
   hasToolCalls: boolean,
 ): StopReason {
-  if (reason === "tool_calls" || hasToolCalls) return "tool_use";
-  if (reason === "stop") return "end_turn";
   if (reason === "length") return "max_tokens";
+  if (reason === "tool_calls" || (hasToolCalls && (!reason || reason === "stop"))) {
+    return "tool_use";
+  }
+  if (reason === "stop") return "end_turn";
   return "other";
 }
 
@@ -215,7 +219,9 @@ export function buildOpenAIRequest(
 
   return {
     model: request.model,
-    max_tokens: request.maxTokens,
+    ...(options.useMaxCompletionTokens
+      ? { max_completion_tokens: request.maxTokens }
+      : { max_tokens: request.maxTokens }),
     messages,
     ...(tools.length > 0 ? { tools } : {}),
     stream: true,
@@ -229,6 +235,7 @@ export interface OpenAICompatibleProviderOptions {
   apiKey: string;
   baseURL?: string;
   defaultHeaders?: Record<string, string>;
+  useMaxCompletionTokens?: boolean;
   /**
    * Controls whether explicit `cache_control: { type: "ephemeral" }` blocks are added.
    * Pass a predicate for multi-vendor gateways like OpenRouter where only certain
@@ -256,15 +263,16 @@ export function createOpenAICompatibleProvider(
       return page.data.map((m) => m.id).sort();
     },
 
-    async *streamTurn(
-      request: ModelTurnRequest,
-    ): AsyncGenerator<ProviderStreamEvent, void, void> {
+    streamTurn: normalizeStreamTimeouts(OpenAI.APIConnectionTimeoutError, async function* (request) {
       const explicitCacheControl =
         typeof options.explicitCacheControl === "function"
           ? options.explicitCacheControl(request.model)
           : Boolean(options.explicitCacheControl);
 
-      const params = buildOpenAIRequest(request, { explicitCacheControl });
+      const params = buildOpenAIRequest(request, {
+        explicitCacheControl,
+        useMaxCompletionTokens: options.useMaxCompletionTokens,
+      });
       const stream = await client.chat.completions.create(params, {
         signal: request.signal,
       });
@@ -282,6 +290,7 @@ export function createOpenAICompatibleProvider(
         outputTokens: 0,
         cacheReadTokens: 0,
         cacheWriteTokens: 0,
+        unreported: [...TOKEN_USAGE_FIELDS],
       };
 
       for await (const chunk of stream) {
@@ -319,14 +328,22 @@ export function createOpenAICompatibleProvider(
           const details = chunk.usage.prompt_tokens_details as
             | { cached_tokens?: number; cache_write_tokens?: number }
             | undefined;
-          const promptTokens = chunk.usage.prompt_tokens ?? 0;
+          const fields = {
+            inputTokens: chunk.usage.prompt_tokens,
+            // OpenAI-compatible prompt_tokens already includes cached tokens.
+            promptTokens: chunk.usage.prompt_tokens,
+            outputTokens: chunk.usage.completion_tokens,
+            cacheReadTokens: details?.cached_tokens,
+            cacheWriteTokens: details?.cache_write_tokens,
+          };
+          const unreported = TOKEN_USAGE_FIELDS.filter((field) => fields[field] == null);
           usage = {
-            inputTokens: promptTokens,
-            // OpenAI-compatible prompt_tokens already includes cached_tokens
-            promptTokens,
-            outputTokens: chunk.usage.completion_tokens ?? 0,
-            cacheReadTokens: details?.cached_tokens ?? 0,
-            cacheWriteTokens: details?.cache_write_tokens ?? 0,
+            inputTokens: fields.inputTokens ?? 0,
+            promptTokens: fields.promptTokens ?? 0,
+            outputTokens: fields.outputTokens ?? 0,
+            cacheReadTokens: fields.cacheReadTokens ?? 0,
+            cacheWriteTokens: fields.cacheWriteTokens ?? 0,
+            ...(unreported.length > 0 ? { unreported } : {}),
           };
         }
       }
@@ -354,6 +371,6 @@ export function createOpenAICompatibleProvider(
         stopReason: mapFinishReason(finishReason, toolCalls.length > 0),
         usage,
       };
-    },
+    }),
   };
 }

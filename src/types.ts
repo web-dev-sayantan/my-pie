@@ -1,5 +1,30 @@
 import type { z } from "zod";
 import type { AutoCompactConfig, ContextTracker } from "./context.js";
+import type { CapturedToolOutput } from "./tool-output.js";
+import type { WorkspaceEffectUpdate } from "./workspace-effects.js";
+
+export type ToolPolicyMode = "read-only" | "workspace-write";
+export type ToolAccess = "read" | "write" | "shell";
+
+export interface ToolPolicy {
+  readonly mode: ToolPolicyMode;
+  readonly shellSandbox?: "required";
+  /** Return a denial reason to further restrict the selected mode. */
+  readonly authorize?: (invocation: Readonly<{
+    toolName: string;
+    access?: ToolAccess;
+    input: unknown;
+    cwd: string;
+    sessionId?: string;
+  }>) => string | undefined;
+}
+
+export interface ToolDenial {
+  code: "tool_policy_denied";
+  toolName: string;
+  mode: ToolPolicyMode;
+  reason: string;
+}
 
 /**
  * Runtime execution context passed to every tool invocation.
@@ -14,6 +39,12 @@ export interface ToolContext {
   signal?: AbortSignal;
   /** Optional session identifier when running inside an AgentSession. */
   sessionId?: string;
+  /** Host-selected mode for executors that enforce their own permissions. */
+  readonly toolMode?: ToolPolicyMode;
+  /** Require an OS-enforced Bash sandbox before running the command. */
+  readonly shellSandbox?: "required";
+  /** Read an archived observation from this session. */
+  readonly getToolOutput?: (ref: string) => CapturedToolOutput | null;
 }
 
 export type ImageMediaType =
@@ -116,12 +147,32 @@ export function formatToolOutputText(output: ToolOutput): string {
  * A single capability the model can invoke.
  * Arguments are validated with Zod before `execute` runs.
  */
-export interface ToolDefinition<TInput = unknown> {
+interface ToolSchema<TInput> {
   name: string;
   description: string;
   inputSchema: z.ZodType<TInput>;
-  execute: (input: TInput, ctx: ToolContext) => Promise<ToolOutput> | ToolOutput;
 }
+
+export interface ExecutableToolDefinition<TInput = unknown> extends ToolSchema<TInput> {
+  /** Requested path for a built-in file mutation. */
+  fileEffectPath?: (input: TInput) => string;
+  /** Declared by trusted tool code. Undeclared tools are denied in read-only mode. */
+  access?: ToolAccess;
+  /** The executor honors the requested OS sandbox for shell commands. */
+  sandboxedShell?: true;
+  execute: (input: TInput, ctx: ToolContext) => Promise<ToolOutput> | ToolOutput;
+  resolve?: never;
+}
+
+export interface RoutedToolDefinition<TInput = unknown> extends ToolSchema<TInput> {
+  /** Resolve without side effects. The dispatcher validates and authorizes the target. */
+  resolve: (input: TInput) => { tool: ExecutableToolDefinition<any>; input: unknown };
+  execute?: never;
+}
+
+export type ToolDefinition<TInput = unknown> =
+  | ExecutableToolDefinition<TInput>
+  | RoutedToolDefinition<TInput>;
 
 export interface ToolCall {
   id: string;
@@ -134,6 +185,8 @@ export interface ToolResult {
   name: string;
   output: ToolOutput;
   isError: boolean;
+  outputRef?: string;
+  denial?: ToolDenial;
 }
 
 /**
@@ -160,7 +213,14 @@ export interface TokenUsage {
   outputTokens: number;
   cacheReadTokens: number;
   cacheWriteTokens: number;
+  /** Fields absent from the provider's response. Their numeric fallback is zero. */
+  unreported?: TokenUsageField[];
 }
+
+export const TOKEN_USAGE_FIELDS = [
+  "inputTokens", "promptTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens",
+] as const;
+export type TokenUsageField = (typeof TOKEN_USAGE_FIELDS)[number];
 
 export interface ContextSnapshot {
   usedTokens: number;
@@ -169,6 +229,7 @@ export interface ContextSnapshot {
 }
 
 export type StopReason = "end_turn" | "tool_use" | "max_tokens" | "other";
+export type RunBudgetCause = "max_tokens" | "max_iterations";
 
 export interface ModelTurnRequest {
   model: string;
@@ -220,6 +281,9 @@ export type LoopEvent =
       name: string;
       output: string;
       isError: boolean;
+      /** Passed from the loop to persistence. Replay exposes only its reference. */
+      capture?: CapturedToolOutput;
+      denial?: ToolDenial;
       attachments?: ToolAttachmentSummary[];
     }
   | {
@@ -245,6 +309,17 @@ export interface AgentLoopOptions {
   /** Append-only conversation history. Mutated in place as turns complete. */
   messages: Message[];
   tools: ToolDefinition<any>[];
+  /** Host-selected authorization for the resolved tool and validated arguments. */
+  toolPolicy?: ToolPolicy;
+  /** Persist effect intent and its observed result before delivering tool output. */
+  recordWorkspaceEffect?: (effect: WorkspaceEffectUpdate) => void;
+  /** Enables capture and same-session retrieval of archived tool observations. */
+  getToolOutput?: ToolContext["getToolOutput"];
+  /** Session-owned input delivered immediately before the next model call. */
+  steering?: {
+    deliverPending(iteration: number): void;
+    continueAfterResponse(): boolean;
+  };
   maxTokens?: number;
   maxIterations?: number;
   promptCaching?: boolean;

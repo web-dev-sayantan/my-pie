@@ -10,13 +10,15 @@ flowchart TD
     B --> C[Call LLM with messages + tool schemas]
     C --> D[Stream text deltas to UI]
     D --> E[Append assistant message to history]
-    E --> F{stop_reason == 'tool_use'?}
-    F -- Yes --> G[Validate & execute each tool call]
+    E --> F{Provider stop reason}
+    F -- tool_use --> G[Validate & execute each tool call]
     G --> H[Append tool_result blocks as user message]
     H --> I{Under maxIterations?}
     I -- Yes --> C
     I -- No --> J[Stop & yield max_iterations event]
-    F -- No --> K[Turn complete — wait for next user prompt]
+    F -- end_turn --> K[Turn complete — wait for next user prompt]
+    F -- max_tokens --> L[Keep partial text and report incomplete]
+    F -- unusable response --> M[Roll back and report failure]
 ```
 
 Every turn follows the same cycle:
@@ -24,8 +26,10 @@ Every turn follows the same cycle:
 1. **Send state:** Pass the full `messages` array, a `system` prompt, and the available `tools` (JSON Schemas) to the model.
 2. **Stream output:** Forward text chunks (`text_delta`) to the UI as they arrive, and assemble the final assistant message (which may contain both `text` and `tool_use` content blocks).
 3. **Check `stop_reason`:**
-   - If `"end_turn"` (or anything other than `"tool_use"`), the model is done. Exit the loop and return control to the user.
+   - If `"end_turn"`, the model is done. Exit the loop and return control to the user.
    - If `"tool_use"`, execute every requested tool, collect the outputs into `tool_result` blocks, append them to `messages`, and **loop again**.
+   - If `"max_tokens"`, keep any partial text and discard unexecuted tool calls. The session records `turn_incomplete` with `cause: "max_tokens"`. The iteration cap records `cause: "max_iterations"` after preserving the last paired tool batch.
+   - An unusable provider response rolls back the turn and records `turn_failed`. A provider timeout remains distinguishable from a user cancellation.
 4. **Recover from tool errors:** If a tool throws or receives invalid arguments, return the error text with `is_error: true` instead of crashing. That lets the model see what went wrong and self-correct on the next iteration.
 
 ## Why the Loop Is an `AsyncGenerator`

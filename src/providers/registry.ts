@@ -1,8 +1,9 @@
 import type { LLMProvider } from "../types.js";
 import { createAnthropicProvider } from "./anthropic.js";
 import { createOpenAICompatibleProvider } from "./openai-compatible.js";
+import { createOpenAIResponsesProvider } from "./openai-responses.js";
 
-export type ProviderId = "anthropic" | "openrouter" | "openai" | "omlx" | "ollama";
+export type ProviderId = "anthropic" | "openrouter" | "openai" | "openai-responses" | "omlx" | "ollama";
 
 export interface ProviderPreset {
   id: ProviderId;
@@ -66,7 +67,20 @@ export const PROVIDER_PRESETS: Record<ProviderId, ProviderPreset> = {
       createOpenAICompatibleProvider({
         id: "openai",
         apiKey: requireEnv(env, "OPENAI_API_KEY", "openai"),
+        baseURL: env.OPENAI_BASE_URL,
+        useMaxCompletionTokens: true,
         explicitCacheControl: false,
+      }),
+  },
+
+  "openai-responses": {
+    id: "openai-responses",
+    defaultModel: "gpt-4.1",
+    envKey: "OPENAI_API_KEY",
+    create: (env) =>
+      createOpenAIResponsesProvider({
+        apiKey: requireEnv(env, "OPENAI_API_KEY", "openai-responses"),
+        baseURL: env.OPENAI_BASE_URL,
       }),
   },
 

@@ -30,3 +30,5 @@ The first milestone is a bounded coding run with a machine-readable outcome. Eac
 Each implementation follows the repository [engineering guidelines](../../AGENTS.md). Add regression tests to `src/verify.ts` and run `pnpm check`. For persistence, concurrency, daemon, and protocol changes, cover concurrent callers, injected write failure, late cancellation, re-entrant callbacks, and shutdown while active. Keep state transitions and their lifecycle events atomic.
 
 The [frontier harness research](../frontier-harness-research.md) explains the reference designs. The [existing hardening backlog](../TODO.md) lists the store and daemon guardrails.
+
+Tickets 01–12 have implementations and regression coverage. Ticket 08 remains a standalone [file checkpoint experiment](../scoped-file-restore-experiment.md). Ticket 13 has an opt-in adapter and an offline comparison. The [live model comparison](../openai-responses-experiment.md) is pending.

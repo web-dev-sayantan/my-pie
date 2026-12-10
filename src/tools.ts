@@ -5,8 +5,11 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { z } from "zod";
+import { toolOutputRefFromPath } from "./tool-output.js";
+import { prepareBashLaunch, type BashLaunch } from "./bash-sandbox.js";
 import {
   formatByteSize,
+  type ExecutableToolDefinition,
   type ImageMediaType,
   type ToolContentBlock,
   type ToolContext,
@@ -33,8 +36,8 @@ const BINARY_SNIFF_BYTES = 8_192;
  * Helper to preserve strong inference between a tool's Zod schema and `execute`.
  */
 export function defineTool<TInput>(
-  tool: ToolDefinition<TInput>,
-): ToolDefinition<TInput> {
+  tool: ExecutableToolDefinition<TInput>,
+): ExecutableToolDefinition<TInput> {
   return tool;
 }
 
@@ -414,12 +417,12 @@ function createBashOutputCollector(): BashOutputCollector {
 }
 
 async function runBashCommand(params: {
-  command: string;
+  launch: BashLaunch;
   cwd: string;
   timeoutMs: number;
   signal?: AbortSignal;
 }): Promise<string> {
-  const { command, cwd, timeoutMs, signal } = params;
+  const { launch, cwd, timeoutMs, signal } = params;
   signal?.throwIfAborted();
 
   return new Promise<string>((resolve, reject) => {
@@ -428,8 +431,9 @@ async function runBashCommand(params: {
       return;
     }
 
-    const child = spawn("bash", ["-c", command], {
+    const child = spawn(launch.file, launch.args, {
       cwd,
+      env: launch.env,
       detached: process.platform !== "win32",
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -582,13 +586,14 @@ async function runBashCommand(params: {
  * When `pinnedRootDir` is omitted, each tool dynamically uses `ctx.cwd`,
  * allowing a single toolset to serve parallel sessions in different directories.
  */
-export function createCoreTools(pinnedRootDir?: string): ToolDefinition<any>[] {
+export function createCoreTools(pinnedRootDir?: string): ExecutableToolDefinition<any>[] {
   const readFile = defineTool({
     name: "read_file",
+    access: "read",
     description:
-      "Read a text file (optionally sliced by 1-based offset/limit lines) or an image file (PNG, JPEG, GIF, WebP) relative to the workspace root.",
+      "Read workspace text or an image (PNG, JPEG, GIF, WebP), or retrieve a captured result in this session using its tool-output: path.",
     inputSchema: z.object({
-      path: z.string().describe("Relative path to the file or image to read"),
+      path: z.string().describe("Relative file path or session-scoped tool-output:<ref>"),
       offset: z
         .number()
         .int()
@@ -604,6 +609,19 @@ export function createCoreTools(pinnedRootDir?: string): ToolDefinition<any>[] {
     }),
     async execute({ path: filePath, offset, limit }, ctx) {
       ctx.signal?.throwIfAborted();
+      const ref = toolOutputRefFromPath(filePath);
+      if (ref) {
+        if (offset !== undefined || limit !== undefined) {
+          throw new Error("Line offsets and limits apply only to workspace files.");
+        }
+        const capture = ctx.getToolOutput?.(ref);
+        if (!capture) throw new Error(`Captured output unavailable for "${filePath}".`);
+        const notice = "[captured output truncated to the archive limit]";
+        if (!capture.truncated) return capture.output;
+        return typeof capture.output === "string"
+          ? `${capture.output}\n${notice}`
+          : [...capture.output, { type: "text", text: notice }];
+      }
       const rootDir = resolveToolRoot(pinnedRootDir, ctx);
       const lexicalTarget = resolveInsideRoot(rootDir, filePath);
       const target = await assertExistingPathInsideRoot(
@@ -700,6 +718,8 @@ export function createCoreTools(pinnedRootDir?: string): ToolDefinition<any>[] {
 
   const writeFile = defineTool({
     name: "write_file",
+    access: "write",
+    fileEffectPath: ({ path }) => path,
     description:
       "Create or overwrite a UTF-8 file relative to the workspace root (creates parent directories as needed).",
     inputSchema: z.object({
@@ -711,6 +731,7 @@ export function createCoreTools(pinnedRootDir?: string): ToolDefinition<any>[] {
       const rootDir = resolveToolRoot(pinnedRootDir, ctx);
       const target = resolveInsideRoot(rootDir, filePath);
       await assertWritablePathInsideRoot(rootDir, target, filePath);
+      ctx.signal?.throwIfAborted();
       await fs.mkdir(path.dirname(target), { recursive: true });
       ctx.signal?.throwIfAborted();
       await fs.writeFile(target, content, "utf8");
@@ -720,6 +741,8 @@ export function createCoreTools(pinnedRootDir?: string): ToolDefinition<any>[] {
 
   const editFile = defineTool({
     name: "edit_file",
+    access: "write",
+    fileEffectPath: ({ path }) => path,
     description:
       "Replace an exact string inside a file relative to the workspace root. Fails if the target is missing or matches multiple times unless replaceAll is true.",
     inputSchema: z.object({
@@ -777,6 +800,7 @@ export function createCoreTools(pinnedRootDir?: string): ToolDefinition<any>[] {
 
   const grep = defineTool({
     name: "grep",
+    access: "read",
     description:
       "Search for a substring across text files in the workspace and return matching file:line entries.",
     inputSchema: z.object({
@@ -856,6 +880,8 @@ export function createCoreTools(pinnedRootDir?: string): ToolDefinition<any>[] {
 
   const bash = defineTool({
     name: "bash",
+    access: "shell",
+    sandboxedShell: true,
     description:
       "Run a shell command via bash in the workspace (for listing directories, git, tests, builds, scripts, and CLI tools). Non-zero exit codes and timeouts return errors with captured output.",
     inputSchema: z.object({
@@ -878,18 +904,17 @@ export function createCoreTools(pinnedRootDir?: string): ToolDefinition<any>[] {
     }),
     async execute({ command, cwd: subDir, timeoutMs }, ctx) {
       ctx.signal?.throwIfAborted();
-      const rootDir = resolveToolRoot(pinnedRootDir, ctx);
-      let execCwd: string;
+      const lexicalRoot = path.resolve(resolveToolRoot(pinnedRootDir, ctx));
+      const rootDir = await fs.realpath(lexicalRoot);
+      let execCwd = rootDir;
 
       if (subDir) {
-        const lexicalSubDir = resolveInsideRoot(rootDir, subDir);
-        execCwd = await assertExistingPathInsideRoot(
-          rootDir,
-          lexicalSubDir,
-          subDir,
-        );
-      } else {
-        execCwd = await fs.realpath(path.resolve(rootDir));
+        const lexicalSubDir = resolveInsideRoot(lexicalRoot, subDir);
+        const relativeSubDir = path.relative(lexicalRoot, lexicalSubDir);
+        execCwd = await fs.realpath(path.join(rootDir, relativeSubDir));
+        if (isRelativeOutsideRoot(rootDir, execCwd)) {
+          throw new Error(`Path escapes workspace root via symlink: ${subDir}`);
+        }
       }
 
       const stat = await fs.stat(execCwd);
@@ -897,12 +922,24 @@ export function createCoreTools(pinnedRootDir?: string): ToolDefinition<any>[] {
         throw new Error(`bash cwd is not a directory: ${subDir ?? execCwd}`);
       }
 
-      return runBashCommand({
+      const launch = await prepareBashLaunch({
         command,
         cwd: execCwd,
-        timeoutMs: timeoutMs ?? DEFAULT_BASH_TIMEOUT_MS,
+        rootDir,
+        mode: ctx.toolMode,
+        requiresSandbox: ctx.shellSandbox === "required",
         signal: ctx.signal,
       });
+      try {
+        return await runBashCommand({
+          launch,
+          cwd: execCwd,
+          timeoutMs: timeoutMs ?? DEFAULT_BASH_TIMEOUT_MS,
+          signal: ctx.signal,
+        });
+      } finally {
+        launch.cleanup?.();
+      }
     },
   });
 

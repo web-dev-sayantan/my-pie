@@ -60,7 +60,7 @@ When designing local persistence for a coding harness, there are two classic cho
 
 Not every event belongs in SQLite:
 
-- **Committed (`StoredSessionEvent`, `seq: number`):** `user_message`, `iteration_start`, `tool_start`, `tool_end`, `compaction`, `assistant_message`, `turn_end`, `max_iterations`, `turn_completed`, `turn_failed`, `session_updated`. Persisted atomically in `session_events`, assigned monotonic `seq`, and broadcast to live subscribers.
+- **Committed (`StoredSessionEvent`, `seq: number`):** `user_message`, `iteration_start`, `tool_start`, `tool_end`, `compaction`, `assistant_message`, `turn_end`, `max_iterations`, `turn_completed`, `turn_incomplete`, `turn_failed`, `session_updated`. Persisted atomically in `session_events`, assigned monotonic `seq`, and broadcast to live subscribers.
 - **Ephemeral (`EphemeralSessionEvent`, `seq: null`):** `text_delta`. Broadcast live in memory to all attached subscribers so terminals and web UIs stream token-by-token, without writing thousands of SQLite rows per reply. Once the model finishes an iteration, the complete `assistant_message` is persisted with a real `seq`.
 
 ### Why Synchronous `SessionStore` Eliminates the Catch-Up Race
@@ -80,11 +80,39 @@ Because Node's built-in `DatabaseSync` (and `InMemorySessionStore`) executes **s
 - **Atomic checkpoint + event commits:** Turn start (`beginRun`), turn completion/rollback, compaction, and metadata updates (`commitCheckpoint`) write both the `sessions` row update and the corresponding `session_events` entry in a **single** SQLite transaction so crashes can never leave a committed checkpoint without its terminal event.
 - **Atomic rollback on error / timeout / cancel:** Before a turn starts, `AgentSession` snapshots `messages`, `ContextTrackerState`, and `title`. `beginRun()` marks `status = 'running'` **without** overwriting `state_json` or persisting tentative auto-derived titles. If the turn fails, times out, or is cancelled (even late during `turn_end`), both memory and SQLite restore to the pre-turn checkpoint, and a `turn_failed { aborted, rolledBack: true }` event is appended atomically.
 - **PID-aware crash recovery on restart:** If a process is killed (`SIGKILL` / power loss) mid-turn, `sessions.state_json` still holds the last clean pre-turn checkpoint (never a half-written `tool_use` without `tool_results`). On next startup, `SessionManager` calls `store.recoverInterruptedSessions()`, which checks `owner_pid` liveness so another live CLI terminal is never clobbered, flips only dead-process `running` sessions back to `idle`, and appends `turn_failed` using the recorded `active_turn_id`.
-- **Graceful async shutdown:** `await manager.close()` marks sessions as closing, cancels active runs, awaits rollback persistence before closing SQLite, and ensures no in-flight turn crashes with `database is not open`.
+- **Graceful async shutdown:** `await manager.close()` marks sessions as closing, cancels active runs, and waits for rollback before closing SQLite. If the deadline expires, it records the interruption atomically against the owned claim and fences late provider or tool callbacks. If that write fails, the manager leaves SQLite open so shutdown can be retried.
 
 ---
 
+### Steering a live turn
+
+Call `session.steer({ expectedTurnId, requestId, content })` on the process that owns the active turn. A retry of the same request ID and content receives a duplicate receipt without writing another event. The caller must submit a new message after a turn has settled.
+
+`steering_accepted` records the request before it enters the in-memory input queue. `steering_delivered` identifies when the input joins a model request batch after the preceding tool results. A correction pending at a normal stop gets another model call within the existing iteration budget. A correction queued while delivery callbacks run waits for the next batch.
+
+If a limit, failure, cancellation, or crash leaves accepted requests undelivered, the terminal event includes `discardedSteering` with the affected request IDs and reason. Recovery writes that disposition in the same transaction that releases ownership. A delivery event records the local request batch. The provider may still miss that input if cancellation happens before the call, and a failed turn rolls back its conversation checkpoint.
+
+### Workspace effects
+
+The dispatcher records `tool_effect_intent` after authorizing a resolved effectful tool and before executing it. It records `tool_effect_result` when the executor returns or throws, including when cancellation follows the executor's return. These records share the session and turn IDs. An invocation ID is unique within its turn even when a provider repeats a tool call ID.
+
+- A returned `write_file` or `edit_file` is **confirmed** at the requested workspace-relative path.
+- An attempted shell command, another tool with unknown effects, or a failed file operation may have changed state. These results are **possible** effects.
+- An intent without a recorded result is **uncertain**.
+
+`TurnOutcome.workspaceEffects` reports these observations when present. After reopening a session, `getWorkspaceEffects(turnId)` reconstructs them from its event log. Older turns without effect records return an empty list. A failed or cancelled turn rolls back the conversation checkpoint. Effect reports describe what tools may have changed on disk.
+
+### Queued follow-ups
+
+`enqueueFollowUp({ requestId, content })` records a new queue entry. Repeating its request ID with the same content returns the existing entry. `getFollowUps()` lists entries in submission order and `removeFollowUp(requestId)` removes an unstarted entry. Clients receive `follow_up_queued`, `follow_up_removed`, and `user_message` with a `followUpId` when the entry starts.
+
+The store claims the first queued entry in the same transaction that starts its turn. While a run is active, queue changes must go through its owning session. The store checks ownership and the active turn ID in the same transaction as the queue change. A live session drains accepted entries after the current run settles, including after failure or user cancellation. Closing stops the drain before starting any more entries. Reopening exposes the saved queue for inspection. `resumeFollowUps()` starts processing it, and finishing a new run also resumes the drain. An entry already marked started is never automatically retried, including after a process crash. If a claim write fails, the queue remains available for retry.
+
 ## 5. CLI Usage
+
+Sessions load regular `AGENTS.md` files from the nearest Git root through their working directory, using the working directory alone outside Git. A worktree's `.git` file counts as a Git root. The model sees root guidance first and more specific guidance last. Each file contributes up to 8 KiB of UTF-8 text and the combined budget is 24 KiB, allocated to the most specific files first. `/instructions` lists the sources and flags truncation or skipped files.
+
+The system prefix takes a snapshot of project instructions when a session is opened. It stays stable through the turn and across compaction. Reopen or `/resume` the session to pick up edits. Tool access stays with the session's policy.
 
 `src/index.ts` is now a thin subscriber/command client over `SessionManager`:
 

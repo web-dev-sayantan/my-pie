@@ -3,15 +3,26 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import type { ContextTrackerState } from "./context.js";
+import { readFollowUpQueue, type FollowUpEntry } from "./follow-ups.js";
+import {
+  MAX_CAPTURED_TOOL_OUTPUT_BYTES,
+  MAX_CAPTURED_TOOL_OUTPUTS_PER_SESSION,
+  type CapturedToolOutput,
+} from "./tool-output.js";
 import type {
   ContextSnapshot,
   Message,
+  RunBudgetCause,
   StopReason,
   TokenUsage,
   ToolAttachmentSummary,
+  ToolDenial,
+  ToolOutput,
 } from "./types.js";
+import type { WorkspaceEffectEvent } from "./workspace-effects.js";
 
 export type SessionStatus = "idle" | "running" | "error";
+export class SessionRunConflictError extends Error {}
 
 export interface SessionRecord {
   id: string;
@@ -47,10 +58,21 @@ export type SessionUpdateAction =
   | "restored"
   | "title_changed";
 
+type SteeringEventPayload =
+  | { type: "steering_accepted"; turnId: string; requestId: string; content: string }
+  | { type: "steering_delivered"; turnId: string; requestId: string; iteration: number };
+
+export interface SteeringDisposition {
+  requestIds: string[];
+  reason: "cancelled" | "failed" | "budget_exhausted" | "interrupted";
+}
+
 /**
  * Events written mid-turn via `appendEvent` (do not transition session status).
  */
 export type MidTurnSessionEventPayload =
+  | WorkspaceEffectEvent
+  | SteeringEventPayload
   | { type: "iteration_start"; turnId: string; iteration: number }
   | {
       type: "tool_start";
@@ -66,6 +88,8 @@ export type MidTurnSessionEventPayload =
       name: string;
       output: string;
       isError: boolean;
+      outputRef?: string;
+      denial?: ToolDenial;
       attachments?: ToolAttachmentSummary[];
     }
   | {
@@ -96,27 +120,71 @@ export type RunStartSessionEventPayload = {
   type: "user_message";
   turnId: string;
   content: string;
+  /** A queued request is claimed in the same transaction as this event. */
+  followUpId?: string;
 };
 
 /**
  * State/lifecycle events that MUST be paired atomically with `commitCheckpoint()`
  * so a crash can never split a checkpoint write from its corresponding event.
  */
-export type CheckpointSessionEventPayload =
+type TurnTerminalSessionEventPayload = (
   | { type: "turn_completed"; turnId: string }
+  | { type: "turn_incomplete"; turnId: string; cause: RunBudgetCause }
   | {
       type: "turn_failed";
       turnId: string;
       error: string;
       aborted: boolean;
+      timedOut?: boolean;
       rolledBack: boolean;
     }
+  ) & { discardedSteering?: SteeringDisposition };
+
+export type CheckpointSessionEventPayload =
+  | { type: "follow_up_queued"; requestId: string; content: string }
+  | { type: "follow_up_removed"; requestId: string }
+  | TurnTerminalSessionEventPayload
   | {
       type: "session_updated";
       action: SessionUpdateAction;
       detail: string;
     }
   | Extract<MidTurnSessionEventPayload, { type: "compaction" }>;
+
+function isSteeringEvent(payload: PersistedSessionEventPayload): payload is SteeringEventPayload {
+  return payload.type === "steering_accepted" || payload.type === "steering_delivered";
+}
+
+function isRunBoundEvent(
+  payload: MidTurnSessionEventPayload,
+): payload is SteeringEventPayload | WorkspaceEffectEvent {
+  return isSteeringEvent(payload) || payload.type === "tool_effect_intent" || payload.type === "tool_effect_result";
+}
+
+function interruptedTurn(
+  activeTurnId: string | null,
+  events: Iterable<PersistedSessionEventPayload>,
+): Extract<TurnTerminalSessionEventPayload, { type: "turn_failed" }> {
+  const requestIds = new Set<string>();
+  if (activeTurnId !== null) {
+    for (const event of events) {
+      if (!isSteeringEvent(event) || event.turnId !== activeTurnId) continue;
+      if (event.type === "steering_accepted") requestIds.add(event.requestId);
+      else requestIds.delete(event.requestId);
+    }
+  }
+  return {
+    type: "turn_failed",
+    turnId: activeTurnId || "recovery",
+    error: "Previous process exited mid-turn; recovered to last committed checkpoint.",
+    aborted: true,
+    rolledBack: true,
+    ...(requestIds.size > 0
+      ? { discardedSteering: { requestIds: [...requestIds], reason: "interrupted" } }
+      : {}),
+  };
+}
 
 /**
  * Durable, committed session events stored in the append-only event log.
@@ -184,6 +252,8 @@ export interface BeginRunOptions {
 export interface CommitCheckpointOptions {
   /** Reject if the session is currently `running` (e.g. another terminal holds an active turn). */
   requireIdle?: boolean;
+  /** Require the active run to match this store's owner and the given turn identity. */
+  expectedRun?: { turnId: string | null };
   /** Optimistic concurrency guard: reject if persisted `last_seq` differs. */
   expectedLastSeq?: number;
 }
@@ -211,8 +281,8 @@ export interface SessionStoreRuntimeOptions {
 export interface SessionStore {
   createSession(input: CreateSessionInput): SessionRecord;
   getSession(id: string): PersistedSession | null;
+  getSessionRecord(id: string): SessionRecord | null;
   listSessions(options?: { cwd?: string; limit?: number }): SessionRecord[];
-  saveCheckpoint(id: string, patch: SessionCheckpointPatch): SessionRecord;
   /**
    * Atomically claim a session as `running` (recording `owner_pid` and
    * `active_turn_id`) and optionally append its opening event in one transaction.
@@ -233,11 +303,14 @@ export interface SessionStore {
   appendEvent(
     sessionId: string,
     payload: MidTurnSessionEventPayload,
+    capture?: CapturedToolOutput,
   ): StoredSessionEvent;
+  getToolOutput(sessionId: string, ref: string): CapturedToolOutput | null;
   getEvents(
     sessionId: string,
     options?: { afterSeq?: number; limit?: number },
   ): StoredSessionEvent[];
+  getFollowUps(sessionId: string): FollowUpEntry[];
   recoverInterruptedSessions(): number;
   /**
    * Atomically delete an idle session and its event log.
@@ -253,8 +326,48 @@ export function defaultSessionDbPath(
   return env.MY_PIE_DB_PATH || path.join(os.homedir(), ".my-pie", "sessions.db");
 }
 
+function checkFollowUpClaim(queue: FollowUpEntry[], event: RunStartSessionEventPayload): void {
+  const next = queue.find(({ status }) => status === "queued");
+  if (next?.requestId !== event.followUpId || next?.content !== event.content) {
+    throw new Error(`Follow-up "${event.followUpId}" is no longer next in the queue.`);
+  }
+}
+
+function checkFollowUpUpdate(
+  queue: FollowUpEntry[],
+  event: Extract<CheckpointSessionEventPayload, { type: "follow_up_queued" | "follow_up_removed" }>,
+): void {
+  const entry = queue.find(({ requestId }) => requestId === event.requestId);
+  if (event.type === "follow_up_queued" ? entry : entry?.status !== "queued") {
+    throw new Error(`Follow-up "${event.requestId}" cannot be ${event.type === "follow_up_queued" ? "queued" : "removed"}.`);
+  }
+}
+
+function requireFollowUpClaim(id: string, status: SessionStatus, options?: CommitCheckpointOptions): void {
+  if (status === "running" && !options?.expectedRun) {
+    throw new SessionRunConflictError(`Follow-up writes during a run require its active claim for session "${id}".`);
+  }
+}
+
 function nowIso(): string {
   return new Date().toISOString();
+}
+
+function serializeCapture(
+  payload: MidTurnSessionEventPayload,
+  capture: CapturedToolOutput,
+  ownerTurnId: string | null,
+): string {
+  if (payload.type !== "tool_end" ||
+      payload.outputRef !== capture.ref ||
+      payload.turnId !== ownerTurnId) {
+    throw new Error("Captured output must match the active turn's tool result.");
+  }
+  const json = JSON.stringify(capture.output);
+  if (Buffer.byteLength(json) > MAX_CAPTURED_TOOL_OUTPUT_BYTES) {
+    throw new Error("Captured tool output exceeds the archive byte limit.");
+  }
+  return json;
 }
 
 function defaultIsProcessAlive(pid: number): boolean {
@@ -397,6 +510,17 @@ export class SqliteSessionStore implements SessionStore {
         PRIMARY KEY (session_id, seq),
         FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
       );
+
+      CREATE TABLE IF NOT EXISTS session_tool_outputs (
+        session_id TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        ref TEXT NOT NULL,
+        output_json TEXT NOT NULL,
+        truncated INTEGER NOT NULL,
+        PRIMARY KEY (session_id, seq),
+        UNIQUE (session_id, ref),
+        FOREIGN KEY (session_id, seq) REFERENCES session_events(session_id, seq) ON DELETE CASCADE
+      );
     `);
 
     this.ensureSchemaMigrations();
@@ -496,6 +620,15 @@ export class SqliteSessionStore implements SessionStore {
     };
   }
 
+  getSessionRecord(id: string): SessionRecord | null {
+    const row = this.db.prepare(`
+      SELECT id, title, cwd, provider_id, model, prompt_caching,
+        context_window_override, status, message_count, last_seq, created_at, updated_at
+      FROM sessions WHERE id = ?
+    `).get(id) as SessionRow | undefined;
+    return row ? rowToRecord(row) : null;
+  }
+
   listSessions(options: { cwd?: string; limit?: number } = {}): SessionRecord[] {
     const clauses: string[] = [];
     const params: SQLInputValue[] = [];
@@ -527,10 +660,6 @@ export class SqliteSessionStore implements SessionStore {
       .all(...params) as unknown as SessionRow[];
 
     return rows.map(rowToRecord);
-  }
-
-  saveCheckpoint(id: string, patch: SessionCheckpointPatch): SessionRecord {
-    return this.commitCheckpoint(id, patch).record;
   }
 
   beginRun(id: string, options: BeginRunOptions = {}): CommitResult {
@@ -568,21 +697,14 @@ export class SqliteSessionStore implements SessionStore {
             options.expectedLastSeq !== undefined &&
             currentSeq !== options.expectedLastSeq
           ) {
-            throw new Error(
+            throw new SessionRunConflictError(
               `Session "${id}" changed in another process (expected seq ${options.expectedLastSeq}, found ${currentSeq}). Reload the session before continuing.`,
             );
           }
           // Owner process died after our startup — recover the stale run inline before claiming.
           currentSeq += 1;
           const recoveryAt = nowIso();
-          const recoveryPayload: PersistedSessionEventPayload = {
-            type: "turn_failed",
-            turnId: existing.active_turn_id || "recovery",
-            error:
-              "Previous process exited mid-turn; recovered to last committed checkpoint.",
-            aborted: true,
-            rolledBack: true,
-          };
+          const recoveryPayload = this.interruptedTurn(id, existing.active_turn_id);
           this.db
             .prepare(
               `
@@ -592,7 +714,7 @@ export class SqliteSessionStore implements SessionStore {
             )
             .run(id, currentSeq, recoveryAt, JSON.stringify(recoveryPayload));
         } else {
-          throw new Error(
+          throw new SessionRunConflictError(
             `Session "${id}" is already running${ownerPid !== null ? ` in process ${ownerPid}` : ""}. Cancel or wait for it to finish.`,
           );
         }
@@ -600,7 +722,7 @@ export class SqliteSessionStore implements SessionStore {
         options.expectedLastSeq !== undefined &&
         currentSeq !== options.expectedLastSeq
       ) {
-        throw new Error(
+        throw new SessionRunConflictError(
           `Session "${id}" changed in another process (expected seq ${options.expectedLastSeq}, found ${currentSeq}). Reload the session before continuing.`,
         );
       }
@@ -608,6 +730,7 @@ export class SqliteSessionStore implements SessionStore {
       const timestamp = nowIso();
       let storedEvent: StoredSessionEvent | undefined;
       if (options.event) {
+        if (options.event.followUpId !== undefined) checkFollowUpClaim(this.getFollowUps(id), options.event);
         currentSeq += 1;
         this.db
           .prepare(
@@ -683,7 +806,7 @@ export class SqliteSessionStore implements SessionStore {
           `
           SELECT
             id, title, cwd, provider_id, model, prompt_caching,
-            context_window_override, status, owner_pid, message_count, last_seq,
+            context_window_override, status, owner_pid, active_turn_id, message_count, last_seq,
             created_at, updated_at
           FROM sessions
           WHERE id = ?
@@ -693,6 +816,13 @@ export class SqliteSessionStore implements SessionStore {
 
       if (!existing) {
         throw new Error(`Session "${id}" not found.`);
+      }
+
+      if (options?.expectedRun && (
+        existing.status !== "running" || existing.owner_pid !== this.ownerPid ||
+        existing.active_turn_id !== options.expectedRun.turnId
+      )) {
+        throw new SessionRunConflictError(`The expected run is no longer owned for session "${id}".`);
       }
 
       if (options?.requireIdle && existing.status === "running") {
@@ -712,6 +842,10 @@ export class SqliteSessionStore implements SessionStore {
         );
       }
 
+      if (event?.type === "follow_up_queued" || event?.type === "follow_up_removed") {
+        requireFollowUpClaim(id, existing.status, options);
+        checkFollowUpUpdate(this.getFollowUps(id), event);
+      }
       const sets: string[] = [];
       const params: SQLInputValue[] = [];
 
@@ -802,18 +936,31 @@ export class SqliteSessionStore implements SessionStore {
   appendEvent(
     sessionId: string,
     payload: MidTurnSessionEventPayload,
+    capture?: CapturedToolOutput,
   ): StoredSessionEvent {
     return this.inTransaction(() => {
       const row = this.db
-        .prepare("SELECT last_seq FROM sessions WHERE id = ?")
-        .get(sessionId) as { last_seq: number } | undefined;
+        .prepare("SELECT last_seq, owner_pid, active_turn_id FROM sessions WHERE id = ?")
+        .get(sessionId) as {
+          last_seq: number;
+          owner_pid: number | null;
+          active_turn_id: string | null;
+        } | undefined;
 
       if (!row) {
         throw new Error(`Session "${sessionId}" not found.`);
       }
+      if (isRunBoundEvent(payload) && (
+        row.owner_pid !== this.ownerPid || row.active_turn_id !== payload.turnId
+      )) {
+        throw new Error(`Turn "${payload.turnId}" is not active in this session.`);
+      }
 
       const nextSeq = Number(row.last_seq) + 1;
       const createdAt = nowIso();
+      const captureJson = capture
+        ? serializeCapture(payload, capture, row.owner_pid === this.ownerPid ? row.active_turn_id : null)
+        : undefined;
 
       this.db
         .prepare(
@@ -823,6 +970,24 @@ export class SqliteSessionStore implements SessionStore {
           `,
         )
         .run(sessionId, nextSeq, payload.type, createdAt, JSON.stringify(payload));
+
+      if (capture && captureJson !== undefined) {
+        this.db.prepare(
+          `
+          INSERT INTO session_tool_outputs (session_id, seq, ref, output_json, truncated)
+          VALUES (?, ?, ?, ?, ?)
+          `,
+        ).run(sessionId, nextSeq, capture.ref, captureJson, capture.truncated ? 1 : 0);
+        this.db.prepare(
+          `
+          DELETE FROM session_tool_outputs
+          WHERE session_id = ? AND seq <= (
+            SELECT seq FROM session_tool_outputs WHERE session_id = ?
+            ORDER BY seq DESC LIMIT 1 OFFSET ?
+          )
+          `,
+        ).run(sessionId, sessionId, MAX_CAPTURED_TOOL_OUTPUTS_PER_SESSION);
+      }
 
       this.db
         .prepare(
@@ -841,6 +1006,15 @@ export class SqliteSessionStore implements SessionStore {
         createdAt,
       };
     });
+  }
+
+  getToolOutput(sessionId: string, ref: string): CapturedToolOutput | null {
+    const row = this.db.prepare(
+      "SELECT output_json, truncated FROM session_tool_outputs WHERE session_id = ? AND ref = ?",
+    ).get(sessionId, ref) as { output_json: string; truncated: number } | undefined;
+    return row
+      ? { ref, output: JSON.parse(row.output_json) as ToolOutput, truncated: row.truncated === 1 }
+      : null;
   }
 
   getEvents(
@@ -866,6 +1040,28 @@ export class SqliteSessionStore implements SessionStore {
       .all(sessionId, afterSeq) as unknown as EventRow[];
 
     return rows.map(rowToEvent);
+  }
+
+  getFollowUps(sessionId: string): FollowUpEntry[] {
+    const events = this.db.prepare(
+      `SELECT payload_json FROM session_events
+       WHERE session_id = ? AND (type IN ('follow_up_queued', 'follow_up_removed')
+         OR (type = 'user_message' AND json_type(payload_json, '$.followUpId') = 'text'))
+       ORDER BY seq`,
+    ).all(sessionId) as { payload_json: string }[];
+    return readFollowUpQueue(events.map(({ payload_json }) => JSON.parse(payload_json)));
+  }
+
+  private interruptedTurn(id: string, activeTurnId: string | null) {
+    const events = activeTurnId === null ? [] : this.db.prepare(
+      `SELECT payload_json FROM session_events
+       WHERE session_id = ? AND type IN ('steering_accepted', 'steering_delivered')
+       AND json_extract(payload_json, '$.turnId') = ?
+       ORDER BY seq`,
+    ).all(id, activeTurnId) as { payload_json: string }[];
+    return interruptedTurn(activeTurnId, events.map(
+      (event) => JSON.parse(event.payload_json) as PersistedSessionEventPayload,
+    ));
   }
 
   recoverInterruptedSessions(): number {
@@ -911,14 +1107,7 @@ export class SqliteSessionStore implements SessionStore {
         }
 
         const nextSeq = Number(row.last_seq) + 1;
-        const payload: PersistedSessionEventPayload = {
-          type: "turn_failed",
-          turnId: row.active_turn_id || "recovery",
-          error:
-            "Previous process exited mid-turn; recovered to last committed checkpoint.",
-          aborted: true,
-          rolledBack: true,
-        };
+        const payload = this.interruptedTurn(row.id, row.active_turn_id);
         insertEvent.run(row.id, nextSeq, timestamp, JSON.stringify(payload));
         updateSession.run(nextSeq, timestamp, row.id);
         recoveredCount++;
@@ -979,6 +1168,7 @@ export class InMemorySessionStore implements SessionStore {
     }
   >();
   private readonly events = new Map<string, StoredSessionEvent[]>();
+  private readonly toolOutputs = new Map<string, Map<string, CapturedToolOutput>>();
   private readonly ownerPid: number;
   private readonly isProcessAlive: (pid: number) => boolean;
   private nextOrder = 1;
@@ -1024,6 +1214,11 @@ export class InMemorySessionStore implements SessionStore {
     };
   }
 
+  getSessionRecord(id: string): SessionRecord | null {
+    const entry = this.sessions.get(id);
+    return entry ? { ...entry.record } : null;
+  }
+
   listSessions(options: { cwd?: string; limit?: number } = {}): SessionRecord[] {
     let entries = [...this.sessions.values()];
     if (options.cwd) {
@@ -1039,10 +1234,6 @@ export class InMemorySessionStore implements SessionStore {
     return entries.map((e) => ({ ...e.record }));
   }
 
-  saveCheckpoint(id: string, patch: SessionCheckpointPatch): SessionRecord {
-    return this.commitCheckpoint(id, patch).record;
-  }
-
   beginRun(id: string, options: BeginRunOptions = {}): CommitResult {
     const entry = this.sessions.get(id);
     const list = this.events.get(id);
@@ -1050,32 +1241,26 @@ export class InMemorySessionStore implements SessionStore {
       throw new Error(`Session "${id}" not found.`);
     }
 
+    let lastSeq = entry.record.lastSeq;
+    let recoveryEvent: StoredSessionEvent | undefined;
     if (entry.record.status === "running") {
       if (entry.ownerPid !== null && !this.isProcessAlive(entry.ownerPid)) {
         if (
           options.expectedLastSeq !== undefined &&
-          entry.record.lastSeq !== options.expectedLastSeq
+          lastSeq !== options.expectedLastSeq
         ) {
-          throw new Error(
-            `Session "${id}" changed in another process (expected seq ${options.expectedLastSeq}, found ${entry.record.lastSeq}). Reload the session before continuing.`,
+          throw new SessionRunConflictError(
+            `Session "${id}" changed in another process (expected seq ${options.expectedLastSeq}, found ${lastSeq}). Reload the session before continuing.`,
           );
         }
-        const recoveryAt = nowIso();
-        const recoverySeq = entry.record.lastSeq + 1;
-        entry.record.lastSeq = recoverySeq;
-        list.push({
-          type: "turn_failed",
-          turnId: entry.activeTurnId || "recovery",
-          error:
-            "Previous process exited mid-turn; recovered to last committed checkpoint.",
-          aborted: true,
-          rolledBack: true,
-          seq: recoverySeq,
+        recoveryEvent = {
+          ...interruptedTurn(entry.activeTurnId, list),
+          seq: ++lastSeq,
           sessionId: id,
-          createdAt: recoveryAt,
-        });
+          createdAt: nowIso(),
+        };
       } else {
-        throw new Error(
+        throw new SessionRunConflictError(
           `Session "${id}" is already running${entry.ownerPid !== null ? ` in process ${entry.ownerPid}` : ""}. Cancel or wait for it to finish.`,
         );
       }
@@ -1083,29 +1268,31 @@ export class InMemorySessionStore implements SessionStore {
       options.expectedLastSeq !== undefined &&
       entry.record.lastSeq !== options.expectedLastSeq
     ) {
-      throw new Error(
+      throw new SessionRunConflictError(
         `Session "${id}" changed in another process (expected seq ${options.expectedLastSeq}, found ${entry.record.lastSeq}). Reload the session before continuing.`,
       );
     }
 
     const timestamp = nowIso();
-    let storedEvent: StoredSessionEvent | undefined;
-    if (options.event) {
-      const seq = entry.record.lastSeq + 1;
-      entry.record.lastSeq = seq;
-      const stored: StoredSessionEvent = {
-        ...structuredClone(options.event),
-        seq,
-        sessionId: id,
-        createdAt: timestamp,
-      };
-      list.push(stored);
-      storedEvent = structuredClone(stored);
-    }
+    const turnId = options.turnId ?? null;
+    if (options.event?.followUpId !== undefined) checkFollowUpClaim(this.getFollowUps(id), options.event);
+    const openingEvent: StoredSessionEvent | undefined = options.event
+      ? {
+          ...structuredClone(options.event),
+          seq: ++lastSeq,
+          sessionId: id,
+          createdAt: timestamp,
+        }
+      : undefined;
+    const storedEvent = openingEvent ? structuredClone(openingEvent) : undefined;
 
+    // Publish the claim and its events only after preparing fallible input data.
+    if (recoveryEvent) list.push(recoveryEvent);
+    if (openingEvent) list.push(openingEvent);
     entry.record.status = "running";
+    entry.record.lastSeq = lastSeq;
     entry.ownerPid = this.ownerPid;
-    entry.activeTurnId = options.turnId ?? null;
+    entry.activeTurnId = turnId;
     entry.record.updatedAt = timestamp;
     entry.order = this.nextOrder++;
 
@@ -1126,6 +1313,12 @@ export class InMemorySessionStore implements SessionStore {
     if (!entry || !list) {
       throw new Error(`Session "${id}" not found.`);
     }
+    if (options?.expectedRun && (
+      entry.record.status !== "running" || entry.ownerPid !== this.ownerPid ||
+      entry.activeTurnId !== options.expectedRun.turnId
+    )) {
+      throw new SessionRunConflictError(`The expected run is no longer owned for session "${id}".`);
+    }
     if (options?.requireIdle && entry.record.status === "running") {
       throw new Error(
         `Session "${id}" is currently running${entry.ownerPid !== null ? ` in process ${entry.ownerPid}` : ""}. Wait for it to finish before modifying it.`,
@@ -1139,45 +1332,48 @@ export class InMemorySessionStore implements SessionStore {
         `Session "${id}" changed in another process (expected seq ${options.expectedLastSeq}, found ${entry.record.lastSeq}). Reload the session before continuing.`,
       );
     }
-    if (patch.title !== undefined) entry.record.title = patch.title;
-    if (patch.providerId !== undefined) entry.record.providerId = patch.providerId;
-    if (patch.model !== undefined) entry.record.model = patch.model;
+    if (event?.type === "follow_up_queued" || event?.type === "follow_up_removed") {
+      requireFollowUpClaim(id, entry.record.status, options);
+      checkFollowUpUpdate(this.getFollowUps(id), event);
+    }
+    const next = { ...entry, record: { ...entry.record } };
+    if (patch.title !== undefined) next.record.title = patch.title;
+    if (patch.providerId !== undefined) next.record.providerId = patch.providerId;
+    if (patch.model !== undefined) next.record.model = patch.model;
     if (patch.promptCaching !== undefined) {
-      entry.record.promptCaching = patch.promptCaching;
+      next.record.promptCaching = patch.promptCaching;
     }
     if (patch.contextWindowOverride !== undefined) {
-      entry.record.contextWindowOverride = patch.contextWindowOverride;
+      next.record.contextWindowOverride = patch.contextWindowOverride;
     }
     if (patch.status !== undefined) {
-      entry.record.status = patch.status;
-      entry.ownerPid = null;
-      entry.activeTurnId = null;
+      next.record.status = patch.status;
+      next.ownerPid = null;
+      next.activeTurnId = null;
     }
     if (patch.state !== undefined) {
-      entry.state = structuredClone(patch.state);
-      entry.record.messageCount = entry.state.messages.length;
+      next.state = structuredClone(patch.state);
+      next.record.messageCount = next.state.messages.length;
     }
 
     const updatedAt = nowIso();
-    let storedEvent: StoredSessionEvent | undefined;
-    if (event) {
-      const seq = entry.record.lastSeq + 1;
-      entry.record.lastSeq = seq;
-      const stored: StoredSessionEvent = {
-        ...structuredClone(event),
-        seq,
-        sessionId: id,
-        createdAt: updatedAt,
-      };
-      list.push(stored);
-      storedEvent = structuredClone(stored);
-    }
+    const checkpointEvent: StoredSessionEvent | undefined = event
+      ? {
+          ...structuredClone(event),
+          seq: ++next.record.lastSeq,
+          sessionId: id,
+          createdAt: updatedAt,
+        }
+      : undefined;
+    const storedEvent = checkpointEvent ? structuredClone(checkpointEvent) : undefined;
 
-    entry.record.updatedAt = updatedAt;
-    entry.order = this.nextOrder++;
+    next.record.updatedAt = updatedAt;
+    next.order = this.nextOrder++;
+    if (checkpointEvent) list.push(checkpointEvent);
+    this.sessions.set(id, next);
 
     return {
-      record: { ...entry.record },
+      record: { ...next.record },
       ...(storedEvent ? { event: storedEvent } : {}),
     };
   }
@@ -1185,26 +1381,47 @@ export class InMemorySessionStore implements SessionStore {
   appendEvent(
     sessionId: string,
     payload: MidTurnSessionEventPayload,
+    capture?: CapturedToolOutput,
   ): StoredSessionEvent {
     const entry = this.sessions.get(sessionId);
     const list = this.events.get(sessionId);
     if (!entry || !list) {
       throw new Error(`Session "${sessionId}" not found.`);
     }
+    if (isRunBoundEvent(payload) && (
+      entry.ownerPid !== this.ownerPid || entry.activeTurnId !== payload.turnId
+    )) {
+      throw new Error(`Turn "${payload.turnId}" is not active in this session.`);
+    }
     const createdAt = nowIso();
     const seq = entry.record.lastSeq + 1;
-    entry.record.lastSeq = seq;
-    entry.record.updatedAt = createdAt;
-    entry.order = this.nextOrder++;
-
     const stored: StoredSessionEvent = {
       ...structuredClone(payload),
       seq,
       sessionId,
       createdAt,
     };
+    const result = structuredClone(stored);
+    if (capture) {
+      const json = serializeCapture(payload, capture, entry.ownerPid === this.ownerPid ? entry.activeTurnId : null);
+      const retained = this.toolOutputs.get(sessionId) ?? new Map<string, CapturedToolOutput>();
+      if (retained.has(capture.ref)) throw new Error("Captured output reference already exists.");
+      retained.set(capture.ref, { ...capture, output: JSON.parse(json) as ToolOutput });
+      if (retained.size > MAX_CAPTURED_TOOL_OUTPUTS_PER_SESSION) {
+        retained.delete(retained.keys().next().value!);
+      }
+      this.toolOutputs.set(sessionId, retained);
+    }
+    entry.record.lastSeq = seq;
+    entry.record.updatedAt = createdAt;
+    entry.order = this.nextOrder++;
     list.push(stored);
-    return structuredClone(stored);
+    return result;
+  }
+
+  getToolOutput(sessionId: string, ref: string): CapturedToolOutput | null {
+    const capture = this.toolOutputs.get(sessionId)?.get(ref);
+    return capture ? structuredClone(capture) : null;
   }
 
   getEvents(
@@ -1220,6 +1437,10 @@ export class InMemorySessionStore implements SessionStore {
     return filtered.map((e) => structuredClone(e));
   }
 
+  getFollowUps(sessionId: string): FollowUpEntry[] {
+    return readFollowUpQueue(this.events.get(sessionId) ?? []);
+  }
+
   recoverInterruptedSessions(): number {
     let count = 0;
     for (const [id, entry] of this.sessions.entries()) {
@@ -1227,18 +1448,10 @@ export class InMemorySessionStore implements SessionStore {
         if (entry.ownerPid !== null && this.isProcessAlive(entry.ownerPid)) {
           continue;
         }
-        const turnId = entry.activeTurnId || "recovery";
         this.commitCheckpoint(
           id,
           { status: "idle" },
-          {
-            type: "turn_failed",
-            turnId,
-            error:
-              "Previous process exited mid-turn; recovered to last committed checkpoint.",
-            aborted: true,
-            rolledBack: true,
-          },
+          interruptedTurn(entry.activeTurnId, this.events.get(id) ?? []),
         );
         count++;
       }
@@ -1257,6 +1470,7 @@ export class InMemorySessionStore implements SessionStore {
       }
     }
     this.events.delete(id);
+    this.toolOutputs.delete(id);
     return this.sessions.delete(id);
   }
 

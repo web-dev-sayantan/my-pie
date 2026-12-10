@@ -33,8 +33,8 @@ In coding harnesses, 70–90% of context bloat comes from stale `read_file`, `gr
 Stage 1 (`maskToolOutputs`) replaces bulky text tool outputs **and** older multimodal image outputs with clean 1-line stubs while preserving exact `toolCallId` pairing required by Anthropic and OpenAI:
 
 ```text
-[cleared: read_file("src/loop.ts") — 162 lines, 4,820 chars; re-run tool if exact output is needed]
-[cleared: read_file("assets/diagram.png") — 1 image (image/png, 48.2 KB); re-run tool if exact output is needed]
+[cleared: bash("git diff") — 162 lines, 4,820 chars; retrieve with read_file({"path":"tool-output:out_550e8400-e29b-41d4-a716-446655440000"})]
+[cleared: read_file("assets/diagram.png") — 1 image (image/png, 48.2 KB); original capture unavailable]
 ```
 
 Vision blocks use a realistic vision token heuristic (`IMAGE_TOKEN_ESTIMATE = 1,600` tokens per image, rather than `base64.length / 4`) so reading a screenshot never falsely triggers emergency compaction, while Stage 1 masking ensures old base64 payloads are dropped cleanly once no longer needed. Stage 2 summarization also strips base64 via `formatToolOutputText()` before calling the summary model.
@@ -43,6 +43,14 @@ Vision blocks use a realistic vision token heuristic (`IMAGE_TOKEN_ESTIMATE = 1,
 - **Manual `/compact`** clears all interim tool outputs (`keepRecentToolMessages: 0`) and stops immediately if context is comfortably below target.
 - **Safe undo (`/restore`)**: every compaction (auto or manual) saves a 1-slot pre-compaction snapshot on `ContextTracker`, so `/restore` instantly rolls back if a model ever loses its thread.
 - **Atomic turn rollback**: before each turn starts, the REPL snapshots both `messages` and `ContextTracker` state (`snapshotState()` / `restoreState()`). If an auto-compacted turn is cancelled or errors mid-flight, both history and tracker metrics/snapshots roll back together so `/restore` never resurrects a failed turn.
+
+### Captured output
+
+A session retains its latest 128 captured tool results, including results recorded before a cancellation. A stored `tool_end` event keeps a preview of up to 2,048 characters and an `outputRef`. SQLite writes the capture and the event in the same transaction, so a subscriber can look it up as soon as the event arrives. The archive survives restart with a SQLite store and is deleted with the session.
+
+Pass the reference to `AgentSession.getToolOutput(ref)` or call `read_file({"path":"tool-output:<ref>"})` in the same session. Retrieval reads the original capture. An evicted, unknown, or foreign reference reports that the output is unavailable. Use a leading `./` to read a workspace file whose name starts with `tool-output:`.
+
+The archive stores up to 128 KiB of serialized output per result. Larger results retain a text preview marked as truncated. Tool-specific limits still apply. For example, a Bash result may already include an abbreviated head and tail and the tool's original truncation notice. Replay keeps the reference even after eviction.
 
 ### Stage 2 — Structured LLM Summary (Fallback / Explicit `/compact --summarize [focus]`)
 When dialogue text itself still exceeds target (e.g., marathon sessions or small 32k local windows), or when you pass `--summarize` / a focus topic:

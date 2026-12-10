@@ -1,15 +1,25 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import fs from "node:fs/promises";
+import { createServer } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { PassThrough } from "node:stream";
+import { createInterface } from "node:readline";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { stripVTControlCharacters } from "node:util";
+import Anthropic from "@anthropic-ai/sdk";
+import OpenAI from "openai";
 import { z } from "zod";
+import { BashSandboxUnavailableError } from "./bash-sandbox.js";
+import {
+  previewScopedFileRestore,
+  readFileImage,
+  type FileCheckpoint,
+} from "./experiments/scoped-file-restore.js";
 import {
   ContextTracker,
   IMAGE_TOKEN_ESTIMATE,
@@ -29,14 +39,24 @@ import {
 } from "./model-catalog.js";
 import { buildAnthropicRequest, createAnthropicProvider } from "./providers/anthropic.js";
 import { buildOpenAIRequest, createOpenAICompatibleProvider } from "./providers/openai-compatible.js";
+import { createOpenAIResponsesProvider } from "./providers/openai-responses.js";
 import { isProviderId, openRouterUsesExplicitCache } from "./providers/registry.js";
 import { SessionManager } from "./session.js";
 import {
   InMemorySessionStore,
   SqliteSessionStore,
   type SessionEvent,
+  type SessionStateSnapshot,
+  type SessionStore,
+  type SessionStoreRuntimeOptions,
 } from "./store.js";
 import { ToolRegistry, createDefaultToolRegistry } from "./tool-registry.js";
+import { startLocalDaemon, type LocalDaemon } from "./transport/daemon.js";
+import { acquireDaemonLease } from "./transport/daemon-lease.js";
+import {
+  MAX_CAPTURED_TOOL_OUTPUT_BYTES,
+  MAX_CAPTURED_TOOL_OUTPUTS_PER_SESSION,
+} from "./tool-output.js";
 import {
   MAX_BASH_OUTPUT_CHARS,
   createCoreTools,
@@ -53,6 +73,7 @@ import {
   type ToolContentBlock,
 } from "./types.js";
 import { createChalkRenderer } from "./ui/chalk-renderer.js";
+import type { JsonlRecord } from "./ui/jsonl.js";
 import {
   countPhysicalRows,
   createPickerState,
@@ -204,6 +225,981 @@ async function verifyMaxIterationsCap() {
 
   assert.equal(requests.length, 2);
   assert.equal(events.at(-1)?.type, "max_iterations");
+}
+
+async function verifyRunOutcomes() {
+  class FailingOutcomeStore extends InMemorySessionStore {
+    override commitCheckpoint(...args: Parameters<InMemorySessionStore["commitCheckpoint"]>) {
+      if (args[2]?.type === "turn_incomplete" && this.failIncomplete) {
+        throw new Error("Injected incomplete checkpoint failure");
+      }
+      return super.commitCheckpoint(...args);
+    }
+    failIncomplete = false;
+  }
+
+  const store = new FailingOutcomeStore();
+  let toolRuns = 0;
+  let iteration = 0;
+  const tool = defineTool({
+    name: "observe",
+    description: "Record an observation.",
+    inputSchema: z.object({}),
+    async execute() {
+      toolRuns++;
+      return "observed";
+    },
+  });
+  const provider: LLMProvider = {
+    id: "outcome-fixture",
+    async *streamTurn(request) {
+      const prompt = request.messages.findLast((message) => message.role === "user")?.content;
+      if (prompt === "failure") throw new Error("Provider unavailable");
+      if (prompt === "timeout") {
+        // Simulate an SDK that substitutes a generic AbortError for the timeout.
+        await new Promise<void>((resolve) => request.signal?.addEventListener("abort", () => resolve(), { once: true }));
+        throw new DOMException("SDK request aborted", "AbortError");
+      }
+      const stopReason = prompt === "incomplete" ? "max_tokens" : prompt === "iterate" ? "tool_use" : "end_turn";
+      yield {
+        type: "response_complete",
+        stopReason,
+        usage: ZERO_USAGE,
+        assistantMessage: {
+          role: "assistant",
+          text: stopReason === "tool_use" ? "" : "Model text",
+          toolCalls: stopReason === "end_turn" ? [] : [{ id: `call_${++iteration}`, name: "observe", input: {} }],
+        },
+      };
+    },
+  };
+  const manager = new SessionManager({
+    store,
+    resolveProvider: () => provider,
+    createTools: () => ({ tools: [tool], deferredHint: "" }),
+    defaultTurnTimeoutMs: 40,
+  });
+  const createSession = () => manager.createSession({ provider, model: "fixture", cwd: process.cwd() });
+  try {
+    const session = createSession();
+    let chained: ReturnType<typeof session.sendMessage> | undefined;
+    const terminalCheckpoints: Array<ReturnType<typeof store.getSession>> = [];
+    session.subscribe((event) => {
+      if (event.type === "turn_incomplete") {
+        terminalCheckpoints.push(store.getSession(session.id));
+        chained = session.sendMessage("continue");
+      }
+    });
+    const capped = await session.sendMessage("incomplete");
+    assert.deepEqual(capped, {
+      status: "incomplete", ok: false, turnId: capped.turnId,
+      cause: "max_tokens", aborted: false, timedOut: false,
+    });
+    assert.equal(toolRuns, 0);
+    const checkpoint = terminalCheckpoints[0];
+    assert.equal(terminalCheckpoints.length, 1);
+    assert.equal(checkpoint?.record.status, "idle");
+    assert.equal(checkpoint.record.messageCount, 2);
+    assert.deepEqual(checkpoint.state.messages, [
+      { role: "user", content: "incomplete" },
+      { role: "assistant", text: "Model text", toolCalls: [] },
+    ]);
+    assert.ok(chained);
+    assert.equal((await chained).status, "completed");
+
+    const iterating = createSession();
+    const cappedIterations = await iterating.sendMessage("iterate");
+    assert.equal(cappedIterations.status, "incomplete");
+    assert.equal(cappedIterations.cause, "max_iterations");
+    const events = store.getEvents(iterating.id);
+    const limit = events.find((event) => event.type === "max_iterations");
+    assert.equal(toolRuns, limit?.iterations);
+    assert.ok(toolRuns > 0);
+    assert.equal(events.at(-1)?.type, "turn_incomplete");
+    const messages = iterating.getMessages();
+    assert.equal(messages.length, toolRuns * 2 + 1);
+    for (let i = 1; i < messages.length; i += 2) {
+      const call = messages[i];
+      const result = messages[i + 1];
+      assert.equal(call?.role, "assistant");
+      assert.equal(result?.role, "tool_results");
+      assert.equal(call.toolCalls[0]?.id, result.results[0]?.toolCallId);
+    }
+
+    const unstable = createSession();
+    const failed = await unstable.sendMessage("failure");
+    assert.equal(failed.status, "failed");
+    assert.equal(failed.error, "Provider unavailable");
+    const timedOut = await unstable.sendMessage("timeout");
+    assert.equal(timedOut.status, "failed");
+    assert.equal(timedOut.timedOut, true);
+    const timeoutEvent = store.getEvents(unstable.id).at(-1);
+    assert.equal(timeoutEvent?.type, "turn_failed");
+    assert.equal(timeoutEvent.timedOut, true);
+
+    store.failIncomplete = true;
+    const rejected = await unstable.sendMessage("incomplete");
+    assert.equal(rejected.status, "failed");
+    assert.match(rejected.error, /Injected incomplete checkpoint failure/);
+    assert.equal(store.getEvents(unstable.id).some((event) => event.type === "turn_incomplete"), false);
+    assert.deepEqual(unstable.getMessages(), []);
+    store.failIncomplete = false;
+
+    let closing: Promise<void> | undefined;
+    unstable.subscribe((event) => {
+      if (event.type === "turn_end") closing = manager.close();
+    });
+    const cancelled = await unstable.sendMessage("incomplete");
+    assert.ok(closing);
+    await closing;
+    assert.equal(cancelled.status, "cancelled");
+    assert.deepEqual(unstable.getMessages(), []);
+  } finally {
+    await manager.close();
+  }
+}
+
+async function verifyWorkspaceEffects() {
+  const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "my-pie-effects-"));
+  const dbPath = path.join(cwd, "sessions.db");
+  const provider: LLMProvider = {
+    id: "effects-fixture",
+    async *streamTurn(request) {
+      const last = request.messages.at(-1);
+      const requestedFile = last?.role === "user" ? last.content : undefined;
+      const call = requestedFile === "bash"
+        ? { id: "bash", name: "bash", input: { command: "printf observed > command.txt; exit 7" } }
+        : requestedFile
+          ? { id: "write", name: "write_file", input: { path: requestedFile, content: "observed" } }
+          : undefined;
+      yield {
+        type: "response_complete",
+        assistantMessage: {
+          role: "assistant",
+          text: call ? "" : "Done",
+          toolCalls: call ? [call] : [],
+        },
+        stopReason: call ? "tool_use" : "end_turn",
+        usage: ZERO_USAGE,
+      };
+    },
+  };
+  const storeA = new SqliteSessionStore(dbPath);
+  const managerA = new SessionManager({ store: storeA, resolveProvider: () => provider });
+  const storeB = new SqliteSessionStore(dbPath);
+  const managerB = new SessionManager({ store: storeB, resolveProvider: () => provider });
+  try {
+    const session = managerA.createSession({ provider, model: "fixture", cwd });
+    const competing = managerB.getSession(session.id);
+    assert.ok(competing);
+    let shuttingDown: Promise<void> | undefined;
+    session.subscribe((event) => {
+      if (event.type === "tool_effect_intent" && event.action.kind === "file") {
+        event.action.requestedPath = "ignored-subscriber-mutation.txt";
+      }
+      if (event.type === "tool_effect_result") shuttingDown = managerA.close();
+    });
+    const inFlight = session.sendMessage("cancelled.txt");
+    await assert.rejects(competing.sendMessage("competing.txt"), /already running/);
+    const cancelled = await inFlight;
+    await shuttingDown;
+    assert.ok(shuttingDown, "A live effect result callback should have started shutdown.");
+    assert.equal(cancelled.status, "cancelled");
+    const confirmed = {
+      invocationId: "1",
+      tool: "write_file",
+      action: { kind: "file", requestedPath: "cancelled.txt" },
+      status: "confirmed",
+    };
+    assert.deepEqual(cancelled.workspaceEffects, [confirmed]);
+    assert.equal(await fs.readFile(path.join(cwd, "cancelled.txt"), "utf8"), "observed");
+    await assert.rejects(fs.access(path.join(cwd, "competing.txt")), { code: "ENOENT" });
+
+    const reopened = managerB.getSession(session.id, { reload: true });
+    assert.ok(reopened);
+    assert.deepEqual(reopened.getMessages(), []);
+    assert.deepEqual(reopened.getWorkspaceEffects(cancelled.turnId), [confirmed]);
+    const other = managerB.createSession({ provider, model: "fixture", cwd });
+    assert.deepEqual(other.getWorkspaceEffects(cancelled.turnId), []);
+    assert.deepEqual(reopened.getWorkspaceEffects("legacy-turn-without-effects"), []);
+    assert.throws(() => storeB.appendEvent(other.id, {
+      type: "tool_effect_result", turnId: cancelled.turnId, invocationId: "1", result: "returned",
+    }), /not active in this session/);
+    const command = await other.sendMessage("bash");
+    assert.equal(command.status, "completed");
+    assert.deepEqual(command.workspaceEffects, [{
+      invocationId: "1", tool: "bash", action: { kind: "command" }, status: "possible",
+    }]);
+    assert.equal(await fs.readFile(path.join(cwd, "command.txt"), "utf8"), "observed");
+
+    const injection = new DatabaseSync(dbPath);
+    try {
+      injection.exec(`
+        CREATE TRIGGER reject_effect_result BEFORE INSERT ON session_events
+        WHEN NEW.type = 'tool_effect_result'
+        BEGIN SELECT RAISE(ABORT, 'injected result failure'); END
+      `);
+      const failed = await reopened.sendMessage("uncertain.txt");
+      assert.equal(failed.status, "failed");
+      assert.match(failed.error, /injected result failure/);
+      const pending = {
+        invocationId: "1",
+        tool: "write_file",
+        action: { kind: "file", requestedPath: "uncertain.txt" },
+        status: "uncertain",
+      };
+      assert.deepEqual(failed.workspaceEffects, [pending]);
+      assert.equal(await fs.readFile(path.join(cwd, "uncertain.txt"), "utf8"), "observed");
+      const afterFailure = managerB.getSession(session.id, { reload: true });
+      assert.deepEqual(afterFailure?.getMessages(), []);
+      assert.deepEqual(afterFailure?.getWorkspaceEffects(failed.turnId), [pending]);
+      assert.equal(afterFailure?.getRecord().status, "idle");
+      assert.equal(afterFailure?.getEvents().at(-1)?.type, "turn_failed");
+    } finally {
+      injection.close();
+    }
+  } finally {
+    await Promise.all([managerA.close(), managerB.close()]);
+    await fs.rm(cwd, { recursive: true, force: true });
+  }
+}
+
+async function verifyProjectInstructions() {
+  const temp = await fs.mkdtemp(path.join(os.tmpdir(), "my-pie-instructions-"));
+  const root = path.join(temp, "repo");
+  const pkg = path.join(root, "packages");
+  const cwd = path.join(pkg, "app");
+  const external = path.join(temp, "other");
+  const linked = path.join(root, "linked");
+  const store = new InMemorySessionStore();
+  const response: ProviderStreamEvent[] = [{
+    type: "response_complete",
+    assistantMessage: { role: "assistant", text: "Finished", toolCalls: [] },
+    stopReason: "end_turn",
+    usage: ZERO_USAGE,
+  }];
+  const { provider, requests } = createMockProvider("instructions-fixture", Array.from({ length: 6 }, () => response));
+  const manager = new SessionManager({
+    store,
+    resolveProvider: () => provider,
+    createTools: () => ({ tools: [], deferredHint: "- deferred hint" }),
+  });
+  try {
+    await fs.mkdir(cwd, { recursive: true });
+    await Promise.all([fs.mkdir(external), fs.mkdir(linked)]);
+    await fs.writeFile(path.join(root, ".git"), "gitdir: /elsewhere\n");
+    await fs.writeFile(path.join(temp, "AGENTS.md"), "ancestor must not load");
+    await fs.writeFile(path.join(root, "AGENTS.md"), "Root prefers spaces.");
+    await fs.writeFile(path.join(pkg, "AGENTS.md"), `Package rules\n${"a".repeat(8_192)}\ncutoff sentinel`);
+    await fs.writeFile(path.join(cwd, "AGENTS.md"), "App prefers tabs.");
+    await fs.symlink(path.join(temp, "AGENTS.md"), path.join(linked, "AGENTS.md"));
+
+    const app = manager.createSession({ provider, model: "fixture", cwd });
+    const guidance = app.getProjectInstructions();
+    assert.equal(guidance.root, await fs.realpath(root));
+    assert.deepEqual(guidance.sources, [
+      { path: "AGENTS.md", truncated: false },
+      { path: path.join("packages", "AGENTS.md"), truncated: true },
+      { path: path.join("packages", "app", "AGENTS.md"), truncated: false },
+    ]);
+    await app.sendMessage("First prompt");
+    const system = requests[0]!.system;
+    assert.match(system, /deferred hint[\s\S]*Root prefers spaces[\s\S]*Package rules[\s\S]*App prefers tabs/);
+    assert.doesNotMatch(system, /ancestor must not load|cutoff sentinel/);
+    await app.sendMessage("Second prompt");
+    assert.equal(requests[1]!.system, system);
+    assert.equal((await app.compact({ forceSummarize: true })).changed, true);
+    await app.sendMessage("After compaction");
+    assert.equal(requests[3]!.system, system);
+
+    const outside = manager.createSession({ provider, model: "fixture", cwd: external });
+    assert.deepEqual(outside.getProjectInstructions().sources, []);
+    await outside.sendMessage("Another workspace");
+    assert.doesNotMatch(requests[4]!.system, /Root prefers spaces|ancestor must not load/);
+    const withSymlink = manager.createSession({ provider, model: "fixture", cwd: linked });
+    assert.match(withSymlink.getProjectInstructions().sources.at(-1)!.skipped!, /regular file/);
+
+    await fs.writeFile(path.join(cwd, "AGENTS.md"), "App now prefers two spaces.");
+    const reloaded = manager.getSession(app.id, { reload: true });
+    assert.ok(reloaded);
+    await reloaded.sendMessage("After reload");
+    assert.match(requests[5]!.system, /App now prefers two spaces/);
+    assert.doesNotMatch(requests[5]!.system, /App prefers tabs/);
+  } finally {
+    await manager.close();
+    await fs.rm(temp, { recursive: true, force: true });
+  }
+}
+
+async function verifyActiveTurnSteering() {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "my-pie-steering-"));
+  const dbPath = path.join(root, "sessions.sqlite");
+  let startTool!: () => void;
+  let resumeTool!: () => void;
+  const toolStarted = new Promise<void>((resolve) => { startTool = resolve; });
+  const toolResume = new Promise<void>((resolve) => { resumeTool = resolve; });
+  const tool = defineTool({
+    name: "wait_for_user",
+    description: "Wait for the steering fixture.",
+    inputSchema: z.object({}),
+    access: "read",
+    async execute() {
+      startTool();
+      await toolResume;
+      return "all tool output";
+    },
+  });
+  const answer = (text: string): ProviderStreamEvent => ({
+    type: "response_complete",
+    assistantMessage: { role: "assistant", text, toolCalls: [] },
+    stopReason: "end_turn",
+    usage: ZERO_USAGE,
+  });
+  const { provider, requests } = createMockProvider("steering", [
+    [
+      { type: "text_delta", text: "streamed" },
+      {
+        type: "response_complete",
+        assistantMessage: {
+          role: "assistant", text: "planning",
+          toolCalls: [{ id: "wait", name: "wait_for_user", input: {} }],
+        },
+        stopReason: "tool_use",
+        usage: ZERO_USAGE,
+      },
+    ],
+    [answer("first answer")],
+    [answer("corrected answer")],
+    [answer("next turn")],
+  ]);
+  const store = new SqliteSessionStore(dbPath, { ownerPid: 52_001, isProcessAlive: () => true });
+  const peer = new SqliteSessionStore(dbPath, { ownerPid: 52_002, isProcessAlive: () => true });
+  const manager = new SessionManager({
+    store,
+    resolveProvider: () => provider,
+    createTools: () => ({ tools: [tool], deferredHint: "" }),
+  });
+  const peerManager = new SessionManager({ store: peer, resolveProvider: () => provider });
+  const injection = new DatabaseSync(dbPath);
+  try {
+    const session = manager.createSession({ provider, model: "fixture", cwd: root });
+    const attachedPeer = peerManager.getSession(session.id);
+    assert.ok(attachedPeer);
+    const errors: unknown[] = [];
+    let firstTurnId = "";
+    let nextTurn: Promise<unknown> | undefined;
+    let capturedDuplicate = false;
+    let gracefulStops = 0;
+    session.subscribe((event) => {
+      try {
+        if (event.type === "text_delta" && !firstTurnId) {
+          firstTurnId = event.turnId;
+          assert.deepEqual(session.steer({
+            expectedTurnId: firstTurnId, requestId: "stream", content: "while streaming",
+          }), { turnId: firstTurnId, requestId: "stream", duplicate: false });
+        } else if (event.type === "steering_accepted" && event.requestId === "stream") {
+          capturedDuplicate = session.steer({
+            expectedTurnId: firstTurnId, requestId: "stream", content: "while streaming",
+          }).duplicate;
+        } else if (event.type === "turn_end" && event.stopReason === "end_turn" && event.turnId === firstTurnId) {
+          if (++gracefulStops === 1) {
+            session.steer({ expectedTurnId: firstTurnId, requestId: "near-end", content: "after normal stop" });
+          }
+        } else if (event.type === "turn_completed" && event.turnId === firstTurnId) {
+          assert.equal(session.activeTurnId, null);
+          nextTurn = session.sendMessage("new turn");
+          assert.throws(() => session.steer({
+            expectedTurnId: firstTurnId, requestId: "late", content: "old turn",
+          }), /not accepting steering/);
+        }
+      } catch (error) {
+        errors.push(error);
+      }
+    });
+    const inFlight = session.sendMessage("start");
+    await Promise.race([toolStarted, inFlight.then(() => {
+      throw new Error("The steering fixture turn finished before the tool started.");
+    })]);
+    assert.equal(session.activeTurnId, firstTurnId);
+    assert.throws(() => attachedPeer.steer({
+      expectedTurnId: firstTurnId, requestId: "competing", content: "peer",
+    }), /not accepting steering/);
+    assert.throws(() => peer.appendEvent(session.id, {
+      type: "steering_accepted", turnId: firstTurnId, requestId: "peer", content: "peer",
+    }), /not active in this session/);
+    assert.throws(() => session.steer({
+      expectedTurnId: firstTurnId, requestId: "stream", content: "changed request",
+    }), /already used for different content/);
+    injection.exec(`
+      CREATE TRIGGER reject_steering_acceptance BEFORE INSERT ON session_events
+      WHEN NEW.type = 'steering_accepted'
+      BEGIN SELECT RAISE(ABORT, 'injected steering acceptance failure'); END;
+    `);
+    const duringTool = { expectedTurnId: firstTurnId, requestId: "tool", content: "while tool is running" };
+    assert.throws(() => session.steer(duringTool), /injected steering acceptance failure/);
+    injection.exec("DROP TRIGGER reject_steering_acceptance");
+    assert.equal(session.steer(duringTool).duplicate, false);
+    resumeTool();
+    const first = await inFlight;
+    await nextTurn;
+    assert.equal(first.status, "completed");
+    assert.ok(nextTurn);
+    assert.deepEqual(errors, []);
+    assert.equal(capturedDuplicate, true);
+    assert.deepEqual(requests[1]?.messages.map((message) => message.role), [
+      "user", "assistant", "tool_results", "user", "user",
+    ]);
+    assert.deepEqual(requests[1]?.messages.slice(-2), [
+      { role: "user", content: "while streaming" },
+      { role: "user", content: "while tool is running" },
+    ]);
+    assert.deepEqual(requests[2]?.messages.at(-1), { role: "user", content: "after normal stop" });
+    const events = store.getEvents(session.id);
+    const acceptances = events.filter((event) => event.type === "steering_accepted");
+    assert.deepEqual(acceptances.map(({ turnId, requestId }) => [turnId, requestId]), [
+      [firstTurnId, "stream"], [firstTurnId, "tool"], [firstTurnId, "near-end"],
+    ]);
+    const deliveries = events.filter((event) => event.type === "steering_delivered");
+    assert.deepEqual(deliveries.map(({ turnId, requestId, iteration }) => [turnId, requestId, iteration]), [
+      [firstTurnId, "stream", 2], [firstTurnId, "tool", 2], [firstTurnId, "near-end", 3],
+    ]);
+    assert.ok(events.find((event) => event.type === "tool_end")!.seq < deliveries[0]!.seq);
+    assert.throws(() => session.steer(duringTool), /not accepting steering/);
+  } finally {
+    resumeTool();
+    injection.close();
+    await Promise.all([manager.close(), peerManager.close()]);
+    await fs.rm(root, { recursive: true, force: true });
+  }
+}
+
+async function verifySteeringDisposition() {
+  class FailingDeliveryStore extends InMemorySessionStore {
+    override appendEvent(...args: Parameters<InMemorySessionStore["appendEvent"]>) {
+      if (args[1].type === "steering_delivered") throw new Error("injected steering delivery failure");
+      return super.appendEvent(...args);
+    }
+  }
+  const store = new FailingDeliveryStore();
+  const { provider, requests } = createMockProvider("steering-disposition", [
+    [
+      { type: "text_delta", text: "before cap" },
+      {
+        type: "response_complete",
+        assistantMessage: { role: "assistant", text: "partial", toolCalls: [] },
+        stopReason: "max_tokens",
+        usage: ZERO_USAGE,
+      },
+    ],
+    [
+      { type: "text_delta", text: "before failed delivery" },
+      {
+        type: "response_complete",
+        assistantMessage: { role: "assistant", text: "normal stop", toolCalls: [] },
+        stopReason: "end_turn",
+        usage: ZERO_USAGE,
+      },
+    ],
+    [{ type: "text_delta", text: "before shutdown" }],
+  ]);
+  const manager = new SessionManager({
+    store, resolveProvider: () => provider, createTools: () => ({ tools: [], deferredHint: "" }),
+  });
+  try {
+    const capped = manager.createSession({ provider, model: "fixture" });
+    capped.subscribe((event) => {
+      if (event.type === "text_delta") {
+        capped.steer({ expectedTurnId: event.turnId, requestId: "capped", content: "try again" });
+      }
+    });
+    assert.equal((await capped.sendMessage("budget")).status, "incomplete");
+    const incomplete = store.getEvents(capped.id).at(-1);
+    assert.equal(incomplete?.type, "turn_incomplete");
+    assert.deepEqual(incomplete.discardedSteering, { requestIds: ["capped"], reason: "budget_exhausted" });
+    assert.deepEqual(capped.getMessages(), [
+      { role: "user", content: "budget" },
+      { role: "assistant", text: "partial", toolCalls: [] },
+    ]);
+
+    const faulted = manager.createSession({ provider, model: "fixture" });
+    faulted.subscribe((event) => {
+      if (event.type === "text_delta") {
+        faulted.steer({ expectedTurnId: event.turnId, requestId: "delivery-fault", content: "correction" });
+      }
+    });
+    const failed = await faulted.sendMessage("delivery fault");
+    assert.equal(failed.status, "failed");
+    assert.match(failed.error, /injected steering delivery failure/);
+    assert.equal(requests.length, 2, "A failed delivery must prevent the next provider call.");
+    const failedEvent = store.getEvents(faulted.id).at(-1);
+    assert.equal(failedEvent?.type, "turn_failed");
+    assert.deepEqual(failedEvent.discardedSteering, { requestIds: ["delivery-fault"], reason: "failed" });
+    assert.deepEqual(faulted.getMessages(), []);
+
+    const stopped = manager.createSession({ provider, model: "fixture" });
+    let shutdown: Promise<void> | undefined;
+    stopped.subscribe((event) => {
+      if (event.type === "text_delta") {
+        stopped.steer({ expectedTurnId: event.turnId, requestId: "late", content: "late correction" });
+      } else if (event.type === "steering_accepted") {
+        shutdown = manager.close();
+      }
+    });
+    assert.equal((await stopped.sendMessage("shut down")).status, "cancelled");
+    assert.ok(shutdown);
+    await shutdown;
+    assert.equal(requests.length, 3);
+    const terminal = store.getEvents(stopped.id).at(-1);
+    assert.equal(terminal?.type, "turn_failed");
+    assert.deepEqual(terminal.discardedSteering, { requestIds: ["late"], reason: "cancelled" });
+    assert.deepEqual(stopped.getMessages(), []);
+  } finally {
+    await manager.close();
+  }
+}
+
+async function verifySteeringRecovery() {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "my-pie-steering-recovery-"));
+  const dbPath = path.join(root, "sessions.sqlite");
+  let live = true;
+  const isProcessAlive = (pid: number) => pid === 52_011 && live;
+  const oldOwner = new SqliteSessionStore(dbPath, { ownerPid: 52_011, isProcessAlive });
+  const newOwner = new SqliteSessionStore(dbPath, { ownerPid: 52_012, isProcessAlive });
+  try {
+    for (const id of ["startup", "inline"]) {
+      oldOwner.createSession({
+        id, title: id, cwd: root, providerId: "fixture", model: "fixture",
+        promptCaching: true, contextWindowOverride: null,
+        state: { messages: [], contextTracker: new ContextTracker(8_192).snapshotState() },
+      });
+      oldOwner.beginRun(id, { turnId: `turn-${id}` });
+      for (const requestId of ["delivered", "pending"]) {
+        oldOwner.appendEvent(id, {
+          type: "steering_accepted", turnId: `turn-${id}`, requestId, content: requestId,
+        });
+      }
+      oldOwner.appendEvent(id, {
+        type: "steering_delivered", turnId: `turn-${id}`, requestId: "delivered", iteration: 2,
+      });
+    }
+    assert.equal(newOwner.recoverInterruptedSessions(), 0);
+    live = false;
+    newOwner.beginRun("inline", { turnId: "new-owner" });
+    newOwner.commitCheckpoint("inline", { status: "idle" }, { type: "turn_completed", turnId: "new-owner" });
+    assert.equal(newOwner.recoverInterruptedSessions(), 1);
+    for (const id of ["startup", "inline"]) {
+      const failure = newOwner.getEvents(id).find((event) => event.type === "turn_failed");
+      assert.equal(failure?.turnId, `turn-${id}`);
+      assert.deepEqual(failure.discardedSteering, { requestIds: ["pending"], reason: "interrupted" });
+      assert.deepEqual(newOwner.getSession(id)?.state.messages, []);
+    }
+  } finally {
+    oldOwner.close();
+    newOwner.close();
+    await fs.rm(root, { recursive: true, force: true });
+  }
+}
+
+async function verifyDurableFollowUps() {
+  const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "my-pie-follow-ups-"));
+  const dbPath = path.join(cwd, "queue.db");
+  const providerCalls: string[] = [];
+  const provider: LLMProvider = {
+    id: "queue-fixture",
+    async *streamTurn(request) {
+      const prompt = request.messages.findLast((message) => message.role === "user")!.content;
+      providerCalls.push(prompt);
+      if (prompt === "hold") {
+        yield { type: "text_delta", text: "running" };
+        request.signal?.throwIfAborted();
+        await new Promise<void>((resolve) => request.signal?.addEventListener("abort", () => resolve(), { once: true }));
+        request.signal?.throwIfAborted();
+      }
+      if (prompt === "first") throw new Error("Provider failed first queued turn");
+      yield {
+        type: "response_complete",
+        assistantMessage: { role: "assistant", text: "Done", toolCalls: [] },
+        stopReason: "end_turn",
+        usage: ZERO_USAGE,
+      };
+    },
+  };
+  const open = () => new SessionManager({
+    store: new SqliteSessionStore(dbPath),
+    resolveProvider: () => provider,
+    createTools: () => ({ tools: [], deferredHint: "" }),
+  });
+  const firstManager = open();
+  let resumedManager: SessionManager | undefined;
+  let competitorManager: SessionManager | undefined;
+  try {
+    const session = firstManager.createSession({ provider, model: "fixture", cwd });
+    let stopped: Promise<void> | undefined;
+    let duplicate: ReturnType<typeof session.enqueueFollowUp> | undefined;
+    session.subscribe((event) => {
+      if (event.type !== "text_delta") return;
+      session.enqueueFollowUp({ requestId: "entry-1", content: "first" });
+      duplicate = session.enqueueFollowUp({ requestId: "entry-1", content: "first" });
+      session.enqueueFollowUp({ requestId: "discard", content: "removed" });
+      session.removeFollowUp("discard");
+      session.enqueueFollowUp({ requestId: "entry-2", content: "second" });
+      stopped = firstManager.close();
+    });
+    assert.equal((await session.sendMessage("hold")).status, "cancelled");
+    assert.ok(stopped);
+    await stopped;
+    assert.equal(duplicate?.requestId, "entry-1");
+    assert.deepEqual(providerCalls, ["hold"]);
+
+    resumedManager = open();
+    competitorManager = open();
+    const reopened = resumedManager.getSession(session.id);
+    const competitor = competitorManager.getSession(session.id);
+    assert.ok(reopened && competitor);
+    const statuses = () => reopened.getFollowUps().map(({ requestId, status }) => [requestId, status]);
+    const pending = [["entry-1", "queued"], ["discard", "removed"], ["entry-2", "queued"]];
+    assert.deepEqual(statuses(), pending);
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.exec(`
+        CREATE TRIGGER reject_follow_up_start BEFORE INSERT ON session_events
+        WHEN NEW.type = 'user_message' AND json_extract(NEW.payload_json, '$.followUpId') IS NOT NULL
+        BEGIN SELECT RAISE(ABORT, 'injected queued start failure'); END
+      `);
+      await assert.rejects(reopened.resumeFollowUps(), /injected queued start failure/);
+      assert.deepEqual(statuses(), pending);
+      assert.equal(reopened.isRunning, false);
+      db.exec("DROP TRIGGER reject_follow_up_start");
+    } finally {
+      db.close();
+    }
+
+    reopened.subscribe((event) => {
+      if (event.type === "user_message" && event.followUpId === "entry-1") {
+        reopened.enqueueFollowUp({ requestId: "reentrant", content: "third" });
+      }
+    });
+    const [claim, competingClaim] = await Promise.allSettled([
+      reopened.resumeFollowUps(), competitor.resumeFollowUps(),
+    ]);
+    assert.equal(claim?.status, "fulfilled");
+    assert.equal(competingClaim?.status, "rejected");
+    assert.deepEqual(providerCalls, ["hold", "first", "second", "third"]);
+    assert.deepEqual(statuses(), [
+      ["entry-1", "started"], ["discard", "removed"], ["entry-2", "started"], ["reentrant", "started"],
+    ]);
+    const identities = reopened.getEvents().flatMap((event) =>
+      event.type === "user_message" && event.followUpId ? [event.followUpId] : [],
+    );
+    assert.deepEqual(identities, ["entry-1", "entry-2", "reentrant"]);
+    assert.equal(reopened.enqueueFollowUp({ requestId: "entry-1", content: "first" }).status, "started");
+  } finally {
+    await Promise.all([firstManager.close(), resumedManager?.close(), competitorManager?.close()]);
+    await fs.rm(cwd, { recursive: true, force: true });
+  }
+}
+
+async function verifyFollowUpOwnership(mode: "completed" | "cancelled" | "failed") {
+  const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "my-pie-follow-up-owner-"));
+  const dbPath = path.join(cwd, "sessions.db");
+  let release!: () => void;
+  let streamStarted!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const started = new Promise<void>((resolve) => { streamStarted = resolve; });
+  const calls: string[] = [];
+  const provider: LLMProvider = {
+    id: "queue-owner",
+    async *streamTurn({ messages, signal }) {
+      const prompt = messages.findLast((message) => message.role === "user")!.content;
+      calls.push(prompt);
+      if (prompt === "first") {
+        streamStarted();
+        await held;
+        signal?.throwIfAborted();
+        if (mode === "failed") throw new Error("injected provider failure");
+      }
+      yield {
+        type: "response_complete",
+        assistantMessage: { role: "assistant", text: "done", toolCalls: [] },
+        stopReason: "end_turn",
+        usage: ZERO_USAGE,
+      };
+    },
+  };
+  const open = (ownerPid: number) => new SessionManager({
+    store: new SqliteSessionStore(dbPath, { ownerPid }),
+    resolveProvider: () => provider,
+    createTools: () => ({ tools: [], deferredHint: "" }),
+  });
+  const owner = open(process.pid);
+  const peer = open(2 ** 30);
+  try {
+    const session = owner.createSession({ cwd, provider, model: "fixture" });
+    const first = session.sendMessage("first");
+    await started;
+    const other = peer.getSession(session.id)!;
+    const input = { requestId: "second", content: "second" };
+    const queued = { type: "follow_up_queued", ...input } as const;
+    const expectedRun = { turnId: session.activeTurnId };
+    assert.equal(other.getRecord().lastSeq, session.getRecord().lastSeq);
+    assert.throws(() => other.enqueueFollowUp(input), /currently running/);
+    assert.throws(() => peer.store.commitCheckpoint(session.id, {}, queued), /require its active claim/);
+    assert.throws(() => peer.store.commitCheckpoint(session.id, {}, queued, { expectedRun }), /no longer owned/);
+    assert.throws(() => owner.store.commitCheckpoint(session.id, {}, queued, {
+      expectedRun: { turnId: "stale" },
+    }), /no longer owned/);
+    assert.deepEqual(other.getFollowUps(), []);
+
+    assert.equal(session.enqueueFollowUp(input).status, "queued");
+    const freshPeer = peer.getSession(session.id, { reload: true })!;
+    assert.throws(() => freshPeer.removeFollowUp(input.requestId), /currently running/);
+    assert.throws(() => peer.store.commitCheckpoint(session.id, {}, {
+      type: "follow_up_removed", requestId: input.requestId,
+    }), /require its active claim/);
+    session.enqueueFollowUp({ requestId: " padded ", content: "discard" });
+    session.removeFollowUp(" padded ");
+    let finishQueue!: () => void;
+    const drained = new Promise<void>((resolve) => { finishQueue = resolve; });
+    const unsubscribe = session.subscribe((event) => {
+      if (event.type === "turn_completed" && calls.length === 2) finishQueue();
+    });
+    try {
+      if (mode === "cancelled") assert.equal(session.cancel(), true);
+      release();
+      assert.equal((await first).status, mode);
+      const guard = setTimeout(finishQueue, 1_000);
+      try {
+        await drained;
+      } finally {
+        clearTimeout(guard);
+      }
+    } finally {
+      unsubscribe();
+    }
+    assert.deepEqual(calls, ["first", "second"]);
+    assert.equal(freshPeer.getFollowUps()[0]?.status, "started");
+    assert.equal(freshPeer.getFollowUps()[1]?.status, "removed");
+  } finally {
+    release();
+    await Promise.all([owner.close(), peer.close()]);
+    await fs.rm(cwd, { recursive: true, force: true });
+  }
+}
+
+async function verifyShutdownDeadlineFencesRun() {
+  const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "my-pie-shutdown-deadline-"));
+  const dbPath = path.join(cwd, "sessions.db");
+  let enterTool!: () => void;
+  let finishTool!: () => void;
+  const toolEntered = new Promise<void>((resolve) => { enterTool = resolve; });
+  const toolResult = new Promise<void>((resolve) => { finishTool = resolve; });
+  class TracedStore extends SqliteSessionStore {
+    closed = false;
+    lateWriteAttempts = 0;
+
+    override appendEvent(...args: Parameters<SqliteSessionStore["appendEvent"]>) {
+      if (this.closed) this.lateWriteAttempts++;
+      return super.appendEvent(...args);
+    }
+
+    override commitCheckpoint(...args: Parameters<SqliteSessionStore["commitCheckpoint"]>) {
+      if (this.closed) this.lateWriteAttempts++;
+      return super.commitCheckpoint(...args);
+    }
+
+    override close() {
+      super.close();
+      this.closed = true;
+    }
+  }
+  const store = new TracedStore(dbPath);
+  const { provider } = createMockProvider("late-tool", [[{
+    type: "response_complete",
+    assistantMessage: {
+      role: "assistant", text: "", toolCalls: [{ id: "slow", name: "slow_write", input: {} }],
+    },
+    stopReason: "tool_use",
+    usage: ZERO_USAGE,
+  }]]);
+  const manager = new SessionManager({
+    store,
+    resolveProvider: () => provider,
+    createTools: () => ({
+      deferredHint: "",
+      tools: [defineTool({
+        name: "slow_write",
+        description: "Wait before reporting a fixture effect.",
+        access: "write",
+        inputSchema: z.object({}),
+        async execute() {
+          enterTool();
+          await toolResult;
+          return "done";
+        },
+      })],
+    }),
+  });
+  const controlDb = new DatabaseSync(dbPath);
+  const view = new SqliteSessionStore(dbPath);
+  try {
+    const session = manager.createSession({ cwd, provider, model: "fixture" });
+    let terminalInFlight: boolean | undefined;
+    session.subscribe((event) => {
+      if (event.type === "turn_failed") terminalInFlight = session.hasActiveRun;
+    });
+    const turn = session.sendMessage("hold the tool");
+    await toolEntered;
+    const turnId = session.activeTurnId!;
+    session.steer({ expectedTurnId: turnId, requestId: "pending", content: "correct the tool" });
+    controlDb.exec(`CREATE TRIGGER fail_shutdown BEFORE INSERT ON session_events
+      WHEN NEW.type = 'turn_failed' BEGIN SELECT RAISE(ABORT, 'injected shutdown failure'); END`);
+    try {
+      const closing = manager.close({ timeoutMs: 15 });
+      assert.equal(manager.close(), closing);
+      await assert.rejects(closing, /injected shutdown failure/);
+      assert.equal(store.closed, false);
+      assert.equal(view.getSessionRecord(session.id)?.status, "running");
+      assert.equal(view.getEvents(session.id).some((event) => event.type === "turn_failed"), false);
+    } finally {
+      controlDb.exec("DROP TRIGGER fail_shutdown");
+    }
+
+    await manager.close({ timeoutMs: 15 });
+    assert.equal(manager.didForceClose, true);
+    assert.equal(store.closed, true);
+    assert.equal(terminalInFlight, false);
+    const outcome = await turn;
+    assert.equal(outcome.status, "cancelled");
+    assert.equal(outcome.workspaceEffects?.[0]?.status, "uncertain");
+    assert.equal(outcome.turnId, turnId);
+    assert.deepEqual(view.getSession(session.id)?.state.messages, []);
+    const terminal = view.getEvents(session.id).at(-1);
+    assert.equal(terminal?.type, "turn_failed");
+    assert.deepEqual(terminal.discardedSteering, { requestIds: ["pending"], reason: "cancelled" });
+
+    const replacement = view.beginRun(session.id, { turnId: "replacement" });
+    assert.throws(() => view.commitCheckpoint(session.id, { status: "idle" }, undefined, {
+      expectedRun: { turnId },
+    }), /expected run is no longer owned/);
+    finishTool();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(store.lateWriteAttempts, 0);
+    assert.deepEqual(view.getSessionRecord(session.id), replacement.record);
+  } finally {
+    finishTool();
+    await manager.close();
+    view.close();
+    controlDb.close();
+    await fs.rm(cwd, { recursive: true, force: true });
+  }
+}
+
+async function verifyShutdownDuringExplicitCompaction() {
+  const store = new InMemorySessionStore();
+  let beginSummary!: () => void;
+  let finishSummary!: () => void;
+  const summaryStarted = new Promise<void>((resolve) => { beginSummary = resolve; });
+  const summaryResult = new Promise<void>((resolve) => { finishSummary = resolve; });
+  const provider: LLMProvider = {
+    id: "slow-summary",
+    async *streamTurn(request) {
+      if (!request.promptCaching) {
+        beginSummary();
+        await summaryResult;
+      }
+      yield {
+        type: "response_complete",
+        assistantMessage: { role: "assistant", text: "reply", toolCalls: [] },
+        stopReason: "end_turn",
+        usage: ZERO_USAGE,
+      };
+    },
+  };
+  const manager = new SessionManager({
+    store,
+    resolveProvider: () => provider,
+    createTools: () => ({ tools: [], deferredHint: "" }),
+  });
+  try {
+    const session = manager.createSession({ provider, model: "fixture" });
+    await session.sendMessage("first");
+    await session.sendMessage("second");
+    const before = store.getSession(session.id)?.state;
+    const rejected = assert.rejects(session.compact({ forceSummarize: true }), /cancelled during session shutdown/);
+    await summaryStarted;
+    await manager.close({ timeoutMs: 15 });
+    await rejected;
+    finishSummary();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(manager.didForceClose, true);
+    assert.equal(store.getSessionRecord(session.id)?.status, "idle");
+    assert.deepEqual(store.getSession(session.id)?.state, before);
+    assert.equal(store.getEvents(session.id).some((event) => event.type === "compaction"), false);
+  } finally {
+    finishSummary();
+    await manager.close();
+  }
+}
+
+async function verifyFailedTerminalClaimRetained() {
+  const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "my-pie-owned-run-"));
+  const dbPath = path.join(cwd, "sessions.db");
+  const store = new SqliteSessionStore(dbPath);
+  const provider: LLMProvider = {
+    id: "failed-run",
+    async *streamTurn() { throw new Error("injected provider failure"); },
+  };
+  const manager = new SessionManager({ store });
+  const control = new DatabaseSync(dbPath);
+  try {
+    const session = manager.createSession({ cwd, provider, model: "fixture" });
+    control.exec(`CREATE TRIGGER fail_terminal_claim BEFORE INSERT ON session_events
+      WHEN NEW.type = 'turn_failed' BEGIN SELECT RAISE(ABORT, 'injected terminal failure'); END`);
+    try {
+      await assert.rejects(session.sendMessage("fail while running"), /injected terminal failure/);
+      assert.equal(session.hasActiveRun, false);
+      assert.equal(session.hasOwnedRun, true);
+      assert.throws(() => manager.getSession(session.id, { reload: true }), /Cannot reload running session/);
+      assert.throws(() => manager.deleteSession(session.id), /Cannot delete running session/);
+      assert.equal(manager.getSession(session.id), session);
+    } finally {
+      control.exec("DROP TRIGGER fail_terminal_claim");
+    }
+    await manager.close();
+    assert.equal(session.hasOwnedRun, false);
+    const reopened = new SqliteSessionStore(dbPath);
+    try {
+      assert.equal(reopened.getSessionRecord(session.id)?.status, "idle");
+      assert.equal(reopened.getEvents(session.id).at(-1)?.type, "turn_failed");
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    await manager.close();
+    control.close();
+    await fs.rm(cwd, { recursive: true, force: true });
+  }
+}
+
+async function verifyCompactionRecoversAbandonedClaim() {
+  let alive = true;
+  const store = new InMemorySessionStore({ isProcessAlive: () => alive });
+  const { provider } = createMockProvider("compaction-owner", []);
+  const manager = new SessionManager({ store, resolveProvider: () => provider });
+  try {
+    const session = manager.createSession({ provider, model: "fixture" });
+    store.beginRun(session.id, { turnId: "abandoned" });
+    const reloaded = manager.getSession(session.id, { reload: true })!;
+    await assert.rejects(reloaded.compact(), /already running/);
+    alive = false;
+    assert.equal((await reloaded.compact()).changed, false);
+    const recovery = store.getEvents(session.id).at(-1);
+    assert.equal(recovery?.type, "turn_failed");
+    assert.equal(recovery.turnId, "abandoned");
+    assert.equal(store.getSessionRecord(session.id)?.status, "idle");
+  } finally {
+    await manager.close();
+  }
 }
 
 async function verifyMidConversationProviderSwitch() {
@@ -624,6 +1620,188 @@ async function verifyProviderStreamAbort(
   }
 }
 
+function responsesFrame<T extends { type: string }>(event: T) {
+  return `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`;
+}
+
+async function verifyProviderSdkTimeouts(t: TestContext) {
+  let firstFrames = "";
+  let errorResponse: ((error: Error) => void) | undefined;
+  t.mock.method(globalThis, "fetch", async () => new Response(new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode(firstFrames));
+      errorResponse = (error) => controller.error(error);
+    },
+  }), { headers: streamHeaders }));
+
+  const cases = [
+    {
+      provider: createAnthropicFixtureProvider(),
+      frames: anthropicTextFrames.map(anthropicFrame).join(""),
+      error: new Anthropic.APIConnectionTimeoutError(),
+    },
+    {
+      provider: createOpenAIFixtureProvider(),
+      frames: openAIFrame(openAITextChunk),
+      error: new OpenAI.APIConnectionTimeoutError(),
+    },
+    {
+      provider: createOpenAIResponsesProvider({ apiKey: fixtureKey, baseURL: "https://responses.fixture.invalid/v1" }),
+      frames: responsesFrame({ type: "response.output_text.delta", delta: "Reading " }),
+      error: new OpenAI.APIConnectionTimeoutError(),
+    },
+  ];
+
+  const manager = new SessionManager({
+    store: new InMemorySessionStore(),
+    createTools: () => ({ tools: [], deferredHint: "" }),
+  });
+  try {
+    for (const { provider, frames, error } of cases) {
+      firstFrames = frames;
+      const session = manager.createSession({ provider, model: streamRequest.model, cwd: process.cwd() });
+      session.subscribe((event) => {
+        if (event.type === "text_delta") errorResponse?.(error);
+      });
+
+      const outcome = await session.sendMessage("Read the fixture.");
+      assert.equal(outcome.status, "failed", provider.id);
+      assert.equal(outcome.timedOut, true, provider.id);
+      assert.equal(outcome.aborted, false, provider.id);
+      const event = session.getEvents().at(-1);
+      assert.equal(event?.type, "turn_failed", provider.id);
+      assert.equal(event.timedOut, true, provider.id);
+      assert.equal(event.error, error.message, provider.id);
+
+      const controller = new AbortController();
+      const stream = provider.streamTurn({ ...streamRequest, signal: controller.signal });
+      assert.equal((await stream.next()).value?.type, "text_delta", provider.id);
+      errorResponse?.(error);
+      const reason = new Error("Cancelled by the fixture");
+      controller.abort(reason);
+      await assert.rejects(stream.next(), (error) => error === reason);
+    }
+  } finally {
+    await manager.close();
+  }
+}
+
+async function verifyOpenAIResponsesContinuation(t: TestContext) {
+  const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "my-pie-responses-"));
+  const dbPath = path.join(cwd, "session.db");
+  const baseURL = "https://responses.fixture.invalid/v1";
+  let reads = 0;
+  const tool = defineTool({
+    name: "observe",
+    description: "Return a fixture observation.",
+    access: "read",
+    inputSchema: z.object({}),
+    execute() { reads++; return "observed\n".repeat(500); },
+  });
+  const createManager = () => new SessionManager({
+    store: new SqliteSessionStore(dbPath),
+    resolveProvider: () => createOpenAIResponsesProvider({ apiKey: fixtureKey, baseURL }),
+    createTools: () => ({ tools: [tool], deferredHint: "" }),
+  });
+  const reasoning = (index: number) => ({
+    type: "reasoning", id: `rs_${index}`, summary: [], encrypted_content: `encrypted-fixture-${index}`,
+  });
+  const message = (index: number, text = "Observed") => ({
+    type: "message", id: `msg_${index}`, role: "assistant", phase: "final_answer", status: "completed",
+    content: [{ type: "output_text", text, annotations: [] }],
+  });
+  const call = {
+    type: "function_call", id: "fc_first", call_id: "call_observe", name: "observe",
+    arguments: "{}", status: "completed",
+  };
+  const bodies: Record<string, unknown>[] = [];
+  t.mock.method(globalThis, "fetch", async (input: string, init: RequestInit) => {
+    assert.equal(String(input), `${baseURL}/responses`);
+    const index = bodies.push(JSON.parse(String(init.body))) - 1;
+    const output = index === 0 ? [call] : index === 5
+      ? [message(index, "Partial reply"), { ...call, arguments: '{"unfinished":' }]
+      : [message(index)];
+    const opaque = reasoning(index);
+    const { encrypted_content: _encrypted, ...withoutEncrypted } = opaque;
+    const type = index === 5 ? "response.incomplete" : "response.completed";
+    return new Response([
+      { type: "response.output_item.done", item: opaque, output_index: 0 },
+      ...(index === 0 ? [] : [{ type: "response.output_text.delta", delta: index === 5 ? "Partial reply" : "Observed" }]),
+      {
+        type,
+        response: {
+          output: [withoutEncrypted, ...output],
+          ...(index === 5 ? { incomplete_details: { reason: "max_output_tokens" } } : {}),
+          usage: { input_tokens: 250, output_tokens: 50, input_tokens_details: { cached_tokens: 80 } },
+        },
+      },
+    ].map(responsesFrame).join(""), { headers: streamHeaders });
+  });
+
+  const provider = createOpenAIResponsesProvider({ apiKey: fixtureKey, baseURL });
+  const first = createManager();
+  let reopened: SessionManager | undefined;
+  try {
+    const active = first.createSession({ provider, model: "experiment-model", cwd });
+    const outcome = await active.sendMessage("Take an observation.");
+    assert.equal(outcome.status, "completed", JSON.stringify(outcome));
+    assert.equal(reads, 1);
+    assert.equal(bodies[0]?.store, false);
+    assert.deepEqual(bodies[0]?.include, ["reasoning.encrypted_content"]);
+    const secondRequest = bodies[1]?.input as Record<string, unknown>[];
+    assert.deepEqual(secondRequest[1], reasoning(0));
+    assert.equal(secondRequest[2]?.call_id, "call_observe");
+    assert.equal(secondRequest[3]?.type, "function_call_output");
+    assert.equal(secondRequest[3]?.call_id, secondRequest[2]?.call_id);
+    const usage = active.getEvents().find((event) => event.type === "turn_end");
+    assert.equal(usage?.usage.cacheReadTokens, 80);
+    assert.deepEqual(usage?.usage.unreported, ["cacheWriteTokens"]);
+    assert.doesNotMatch(JSON.stringify(active.getEvents()), /encrypted-fixture/);
+    await first.close();
+
+    reopened = createManager();
+    const resumed = reopened.getSession(active.id);
+    assert.ok(resumed);
+    assert.match(JSON.stringify(resumed.getMessages()), /encrypted-fixture-1/);
+    assert.equal((await resumed.sendMessage("Resume.")).status, "completed");
+    assert.match(JSON.stringify(bodies[2]?.input), /encrypted-fixture-1/);
+    assert.match(JSON.stringify(bodies[2]?.input), /final_answer/);
+    const otherWire = buildOpenAIRequest({
+      ...streamRequest, messages: resumed.getMessages(), tools: [tool],
+    });
+    assert.doesNotMatch(JSON.stringify(otherWire), /encrypted-fixture/);
+
+    const compaction = await resumed.compact();
+    assert.equal(compaction.changed, true);
+    assert.equal(compaction.stage, "mask_tools");
+    assert.equal((await resumed.sendMessage("After compaction.")).status, "completed");
+    assert.match(JSON.stringify(bodies[3]?.input), /encrypted-fixture-0/);
+    assert.doesNotMatch(JSON.stringify(bodies[3]?.input), /encrypted-fixture-[12]/);
+
+    const rotated = createOpenAIResponsesProvider({ apiKey: "rotated-fixture-key", baseURL });
+    for await (const _event of rotated.streamTurn({
+      ...streamRequest,
+      system: String(bodies[3]?.instructions),
+      model: "experiment-model",
+      messages: [...resumed.getMessages(), { role: "user", content: "Credential changed." }],
+      tools: [tool],
+    })) {
+      // Drive the native request builder with the same history and tool list.
+    }
+    assert.doesNotMatch(JSON.stringify(bodies[4]?.input), /encrypted-fixture/);
+
+    const capped = await resumed.sendMessage("Hit the response cap.");
+    assert.equal(capped.status, "incomplete");
+    assert.equal(capped.cause, "max_tokens");
+    assert.equal(reads, 1);
+    assert.deepEqual(resumed.getMessages().at(-1), { role: "assistant", text: "Partial reply", toolCalls: [] });
+  } finally {
+    await first.close();
+    await reopened?.close();
+    await fs.rm(cwd, { recursive: true, force: true });
+  }
+}
+
 async function verifyHybridDeferredToolsPreserveCache() {
   const registry = new ToolRegistry();
   for (const tool of createCoreTools(process.cwd())) {
@@ -736,6 +1914,166 @@ async function verifyHybridDeferredToolsPreserveCache() {
   }
 }
 
+async function verifyResolvedToolPolicy() {
+  const workspace = await fs.mkdtemp(path.join(os.tmpdir(), "my-pie-policy-"));
+  const store = new InMemorySessionStore();
+  const registry = createDefaultToolRegistry();
+  const invocations: string[] = [];
+  registry.deferred(defineTool({
+    name: "deferred_read",
+    access: "read",
+    description: "Read a value.",
+    inputSchema: z.object({ value: z.string().trim().default("default value") }),
+    execute: ({ value }) => {
+      invocations.push("deferred_read");
+      return value;
+    },
+  }));
+  registry.deferred(defineTool({
+    name: "deferred_write",
+    access: "write",
+    description: "Set a value.",
+    inputSchema: z.object({ value: z.string().trim() }),
+    execute: ({ value }) => {
+      invocations.push("deferred_write");
+      return value;
+    },
+  }));
+  registry.eager(defineTool({
+    name: "unknown_access",
+    description: "An unclassified operation.",
+    inputSchema: z.object({}),
+    execute: () => {
+      invocations.push("unknown_access");
+      return "ran";
+    },
+  }));
+  const createTools = () => ({ tools: registry.toLoopTools(), deferredHint: registry.deferredSummary() });
+  const makeProvider = (calls: Array<{ id: string; name: string; input: unknown }>) => createMockProvider("policy-fixture", [
+    [{
+      type: "response_complete",
+      assistantMessage: { role: "assistant", text: "", toolCalls: calls },
+      stopReason: "tool_use",
+      usage: ZERO_USAGE,
+    }],
+    [{
+      type: "response_complete",
+      assistantMessage: { role: "assistant", text: "Finished", toolCalls: [] },
+      stopReason: "end_turn",
+      usage: ZERO_USAGE,
+    }],
+  ]).provider;
+  const readOnlyProvider = makeProvider([
+    { id: "read", name: "read_file", input: { path: "sample.txt" } },
+    { id: "write", name: "write_file", input: { path: "write.txt", content: "denied" } },
+    { id: "edit", name: "edit_file", input: { path: "sample.txt", target: "old", replacement: "new" } },
+    { id: "shell", name: "bash", input: { command: "touch shell.txt" } },
+    { id: "unknown", name: "unknown_access", input: {} },
+    { id: "deferred-write", name: "tool_call", input: { name: "deferred_write", arguments: { value: "denied" } } },
+    { id: "deferred-read", name: "tool_call", input: { name: "deferred_read" } },
+    { id: "search", name: "tool_search", input: { query: "*" } },
+  ]);
+  const authorized: Array<{ toolName: string; input: unknown; cwd: string; sessionId?: string }> = [];
+  const readOnlyManager = new SessionManager({
+    store,
+    createTools,
+    toolPolicy: {
+      mode: "read-only",
+      authorize: (invocation) => {
+        authorized.push(invocation);
+        return undefined;
+      },
+    },
+  });
+
+  try {
+    await fs.writeFile(path.join(workspace, "sample.txt"), "old");
+    const readOnly = readOnlyManager.createSession({ cwd: workspace, provider: readOnlyProvider, model: "fixture" });
+    assert.equal((await readOnly.sendMessage("Try the available tools")).status, "completed");
+    const readOnlyEvents = store.getEvents(readOnly.id).filter((event) => event.type === "tool_end");
+    assert.deepEqual(readOnlyEvents.filter(({ isError }) => isError).map(({ denial }) => denial?.toolName), [
+      "write_file", "edit_file", "bash", "unknown_access", "deferred_write",
+    ]);
+    const nestedDenial = readOnlyEvents.find(({ id }) => id === "deferred-write");
+    assert.equal(nestedDenial?.name, "tool_call");
+    assert.equal(nestedDenial?.denial?.code, "tool_policy_denied");
+    const results = readOnly.getMessages().find((message) => message.role === "tool_results");
+    assert.equal(results?.results.find(({ toolCallId }) => toolCallId === "deferred-write")?.denial?.toolName, "deferred_write");
+    assert.match(readOnlyEvents.find(({ id }) => id === "search")?.output ?? "", /deferred_write/);
+    assert.deepEqual(invocations, ["deferred_read"]);
+    assert.deepEqual(authorized.map(({ toolName }) => toolName), ["read_file", "deferred_read", "tool_search"]);
+    const deferredRead = authorized.find(({ toolName }) => toolName === "deferred_read");
+    assert.deepEqual(deferredRead?.input, { value: "default value" });
+    assert.equal(deferredRead?.cwd, workspace);
+    assert.equal(deferredRead?.sessionId, readOnly.id);
+    assert.deepEqual(await fs.readdir(workspace), ["sample.txt"]);
+    assert.equal(await fs.readFile(path.join(workspace, "sample.txt"), "utf8"), "old");
+
+    const writeStore = new InMemorySessionStore();
+    const writeManager = new SessionManager({
+      store: writeStore,
+      createTools,
+      toolPolicy: {
+        mode: "workspace-write",
+        authorize: ({ toolName, input }) => toolName === "deferred_write" &&
+          (input as { value: string }).value === "blocked" ? "Blocked value." : undefined,
+      },
+    });
+    try {
+      const provider = makeProvider([
+        { id: "write", name: "write_file", input: { path: "write.txt", content: "allowed" } },
+        { id: "deferred-denied", name: "tool_call", input: { name: "deferred_write", arguments: { value: " blocked " } } },
+        { id: "deferred-allowed", name: "tool_call", input: { name: "deferred_write", arguments: { value: "allowed" } } },
+      ]);
+      const writable = writeManager.createSession({ cwd: workspace, provider, model: "fixture" });
+      assert.equal((await writable.sendMessage("Write a file and a value")).status, "completed");
+      const denied = writeStore.getEvents(writable.id).find((event) => event.type === "tool_end" && event.id === "deferred-denied");
+      assert.ok(denied?.type === "tool_end");
+      assert.equal(denied.denial?.reason, "Blocked value.");
+      assert.equal(await fs.readFile(path.join(workspace, "write.txt"), "utf8"), "allowed");
+      assert.deepEqual(invocations, ["deferred_read", "deferred_write"]);
+    } finally {
+      await writeManager.close();
+    }
+
+    for (const name of ["write_file", "tool_call"]) {
+      const controller = new AbortController();
+      const provider = makeProvider([{
+        id: "cancelled",
+        name,
+        input: name === "write_file"
+          ? { path: "cancelled.txt", content: "must not run" }
+          : { name: "deferred_write", arguments: { value: "must not run" } },
+      }]);
+      await assert.rejects(async () => {
+        for await (const _event of runAgentLoop({
+          provider,
+          model: "fixture",
+          system: "",
+          messages: [],
+          tools: registry.toLoopTools(),
+          cwd: workspace,
+          signal: controller.signal,
+          toolPolicy: {
+            mode: "workspace-write",
+            authorize: () => {
+              controller.abort();
+              return undefined;
+            },
+          },
+        })) {
+          // Consume events.
+        }
+      }, { name: "AbortError" });
+      assert.deepEqual(invocations, ["deferred_read", "deferred_write"]);
+      await assert.rejects(fs.access(path.join(workspace, "cancelled.txt")), { code: "ENOENT" });
+    }
+  } finally {
+    await readOnlyManager.close();
+    await fs.rm(workspace, { recursive: true, force: true });
+  }
+}
+
 async function verifyCoreFileTools() {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "my-pie-test-"));
   try {
@@ -766,6 +2104,8 @@ async function verifyCoreFileTools() {
       .get("read_file")!
       .execute({ path: "notes/hello.txt" }, ctx);
     assert.equal(content, "alpha\nBETA_EDITED\ngamma\n");
+    await fs.writeFile(path.join(tmpDir, "tool-output:notes.txt"), "regular file");
+    assert.equal(await byName.get("read_file")!.execute({ path: "tool-output:notes.txt" }, ctx), "regular file");
 
     const grepResult = await byName.get("grep")!.execute(
       {
@@ -1034,6 +2374,9 @@ async function verifyContextTrackingAndCompaction() {
   assert.equal(resolveContextWindow("anthropic", "claude-sonnet-4-5"), 200_000);
   assert.equal(resolveContextWindow("omlx", "qwen3-coder-30b"), 32_768);
   assert.equal(resolveContextWindow("omlx", "qwen3-coder-30b", 65_536), 65_536);
+  const trackerWithPartialUsage = new ContextTracker(32_768);
+  trackerWithPartialUsage.recordTurnUsage({ ...ZERO_USAGE, outputTokens: 0, unreported: ["outputTokens"] }, 0);
+  assert.equal(trackerWithPartialUsage.breakdown({ system: "", tools: [], messages: [] }).source, "estimated");
 
   // 2. Stage 1 observation masking: 1-line stubs with tool arg hints + recent-tail protection + idempotency
   const bigFile = "export const x = 1;\n".repeat(400); // ~8,000 chars
@@ -1690,6 +3033,182 @@ async function verifyHybridSqliteStoreAndRestartSurvival() {
     assert.equal(manager2.getSession(savedId), resumed);
 
     await manager2.close();
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+}
+
+type SessionStoreContractFactory = (
+  dbPath: string,
+  options: SessionStoreRuntimeOptions,
+) => { store: SessionStore; peer: SessionStore };
+
+async function verifySessionStoreContract(factory: SessionStoreContractFactory) {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "my-pie-store-contract-"));
+  const id = "contract-session";
+  const ownerPid = 123_456;
+  let ownerAlive = true;
+  try {
+    const { store, peer } = factory(path.join(tmpDir, "sessions.db"), {
+      ownerPid,
+      isProcessAlive: (pid) => pid !== ownerPid || ownerAlive,
+    });
+    try {
+      const snapshot = () => ({
+        session: peer.getSession(id),
+        events: peer.getEvents(id),
+      });
+      const emptyState = {
+        messages: [],
+        contextTracker: new ContextTracker(8192).snapshotState(),
+      };
+      store.createSession({
+        id,
+        title: "New session",
+        cwd: tmpDir,
+        providerId: "mock",
+        model: "mock-1",
+        promptCaching: true,
+        contextWindowOverride: null,
+        state: emptyState,
+      });
+
+      const injectedFailure = new Error("Injected store input failure");
+      const faultingStart = {
+        turnId: "faulting-turn",
+        event: {
+          type: "user_message",
+          turnId: "faulting-turn",
+          get content(): string {
+            throw injectedFailure;
+          },
+        },
+      } satisfies NonNullable<Parameters<SessionStore["beginRun"]>[1]>;
+      const idle = snapshot();
+      assert.throws(() => store.beginRun(id, faultingStart), injectedFailure);
+      assert.deepEqual(snapshot(), idle, "Failed opening event must leave the session idle");
+
+      const turnId = "first-turn";
+      const start = store.beginRun(id, {
+        turnId,
+        event: { type: "user_message", turnId, content: "First prompt" },
+        expectedLastSeq: 0,
+      });
+      assert.deepEqual(snapshot(), {
+        session: { record: start.record, state: emptyState },
+        events: [start.event],
+      });
+      assert.equal(start.record.status, "running");
+      assert.equal(start.record.lastSeq, 1);
+
+      const running = snapshot();
+      assert.equal(peer.recoverInterruptedSessions(), 0);
+      assert.throws(() => peer.beginRun(id), /already running/);
+      assert.throws(
+        () => peer.commitCheckpoint(id, { title: "Concurrent rename" }, undefined, {
+          requireIdle: true,
+        }),
+        /currently running/,
+      );
+      assert.throws(() => peer.deleteSession(id), /Cannot delete running session/);
+      assert.throws(() => store.commitCheckpoint(id, {}, {
+        type: "follow_up_queued", requestId: "missing-claim", content: "Rejected follow-up",
+      }), /require its active claim/);
+      assert.throws(
+        () => store.appendEvent(id, {
+          type: "tool_start",
+          id: "faulting-tool",
+          turnId,
+          name: "fault",
+          get input(): unknown {
+            throw injectedFailure;
+          },
+        }),
+        injectedFailure,
+      );
+      assert.deepEqual(snapshot(), running, "Rejected writes must leave the running session unchanged");
+
+      const completedState: SessionStateSnapshot = {
+        ...emptyState,
+        messages: [
+          { role: "user", content: "First prompt" },
+          { role: "assistant", text: "First answer", toolCalls: [] },
+        ],
+      };
+      const patch = {
+        title: "First prompt",
+        status: "idle",
+        state: completedState,
+      } as const;
+      assert.throws(
+        () => store.commitCheckpoint(id, patch, {
+          type: "turn_completed",
+          get turnId(): string {
+            throw injectedFailure;
+          },
+        }),
+        injectedFailure,
+      );
+      assert.deepEqual(snapshot(), running, "Failed terminal event must leave the checkpoint unchanged");
+      const completed = store.commitCheckpoint(id, patch, { type: "turn_completed", turnId });
+      assert.deepEqual(peer.getSession(id), { record: completed.record, state: completedState });
+      assert.deepEqual(peer.getEvents(id, { afterSeq: start.record.lastSeq }), [completed.event]);
+      assert.equal(completed.record.status, "idle");
+      assert.equal(completed.record.lastSeq, 2);
+      assert.equal(completed.record.messageCount, 2);
+      assert.throws(() => peer.beginRun(id, { expectedLastSeq: 0 }), /changed in another process/);
+      assert.throws(
+        () => peer.commitCheckpoint(id, { title: "Stale rename" }, undefined, {
+          expectedLastSeq: 0,
+        }),
+        /changed in another process/,
+      );
+
+      const interruptedTurnId = "interrupted-turn";
+      store.beginRun(id, {
+        turnId: interruptedTurnId,
+        event: { type: "user_message", turnId: interruptedTurnId, content: "Interrupted prompt" },
+      });
+      ownerAlive = false;
+      const interrupted = snapshot();
+      assert.throws(() => peer.beginRun(id, { expectedLastSeq: 0 }), /changed in another process/);
+      assert.throws(() => peer.beginRun(id, faultingStart), injectedFailure);
+      assert.deepEqual(snapshot(), interrupted, "Failed takeover must leave ownership and the event log intact");
+
+      assert.equal(peer.recoverInterruptedSessions(), 1);
+      assert.equal(peer.recoverInterruptedSessions(), 0);
+      const recovered = snapshot();
+      assert.equal(recovered.session?.record.status, "idle");
+      assert.equal(recovered.session?.record.title, completed.record.title);
+      assert.deepEqual(recovered.session?.state, completedState);
+      assert.deepEqual(recovered.events.map((event) => event.seq), [1, 2, 3, 4]);
+      const terminalEvent = recovered.events.at(-1);
+      assert.equal(terminalEvent?.type, "turn_failed");
+      assert.equal(terminalEvent.turnId, interruptedTurnId);
+      assert.equal(terminalEvent.aborted, true);
+      assert.equal(terminalEvent.rolledBack, true);
+
+      // Dead owners can also be taken over or deleted without startup recovery.
+      store.beginRun(id, { turnId: "orphaned-turn" });
+      const replacement = peer.beginRun(id, {
+        turnId: "replacement-turn",
+        event: { type: "user_message", turnId: "replacement-turn", content: "Retry" },
+      });
+      const takeover = store.getEvents(id, { afterSeq: 4 });
+      assert.deepEqual(takeover.map((event) => event.type), ["turn_failed", "user_message"]);
+      const orphanedEvent = takeover[0];
+      assert.equal(orphanedEvent?.type, "turn_failed");
+      assert.equal(orphanedEvent.turnId, "orphaned-turn");
+      assert.deepEqual(takeover[1], replacement.event);
+      assert.equal(replacement.record.status, "running");
+      assert.equal(replacement.record.lastSeq, 6);
+      assert.equal(peer.deleteSession(id), true);
+      assert.equal(store.getSession(id), null);
+      assert.deepEqual(store.getEvents(id), []);
+    } finally {
+      if (peer !== store) peer.close();
+      store.close();
+    }
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
@@ -2898,6 +4417,104 @@ async function verifyMultimodalReadFileProvidersCompactionAndPersistence() {
   }
 }
 
+async function verifyBashSandbox(t: TestContext) {
+  const bash = createCoreTools().find((tool) => tool.name === "bash");
+  assert.ok(bash);
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "my-pie-sandbox-"));
+  const workspace = path.join(dir, "workspace's");
+  const outside = path.join(dir, "outside.txt");
+  const secretName = "MY_PIE_TEST_PROVIDER_CREDENTIAL";
+  const previousSecret = process.env[secretName];
+  const previousBashEnv = process.env.BASH_ENV;
+  const startupScript = path.join(dir, "startup.sh");
+  const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
+  const node = (source: string) => `${quote(process.execPath)} -e ${quote(source)}`;
+  const write = (file: string) =>
+    node(`require('node:fs').writeFileSync(${JSON.stringify(file)}, "changed")`);
+  const writeMode = { cwd: workspace, shellSandbox: "required", toolMode: "workspace-write" } as const;
+  const readMode = { ...writeMode, toolMode: "read-only" } as const;
+  let server: ReturnType<typeof createServer> | undefined;
+  try {
+    await fs.mkdir(workspace);
+    process.env[secretName] = "fixture-secret";
+    await fs.writeFile(startupScript, `printf started > ${quote(outside)}`);
+    process.env.BASH_ENV = startupScript;
+    const checkEnv = `printf '%s' "\${${secretName}-absent}"`;
+    assert.equal(await bash.execute({ command: checkEnv }, { cwd: workspace }), "absent");
+    await assert.rejects(fs.stat(outside), { code: "ENOENT" });
+
+    const inside = path.join(workspace, "inside.txt");
+    await assert.rejects(async () => bash.execute({ command: write(inside) }, {
+      cwd: workspace, toolMode: "read-only",
+    }), /Read-only Bash requires an OS sandbox/);
+    await assert.rejects(fs.stat(inside), { code: "ENOENT" });
+    try {
+      // A blocked launcher must never run the model's command as a fallback.
+      await bash.execute({ command: write(inside) }, writeMode);
+    } catch (error) {
+      if (!(error instanceof BashSandboxUnavailableError)) throw error;
+      await assert.rejects(fs.stat(inside), { code: "ENOENT" });
+      assert.match(error.message, /Required Bash sandbox is unavailable/);
+      if (process.env.MY_PIE_REQUIRE_SEATBELT_TEST === "1") throw error;
+      t.diagnostic("Seatbelt is unavailable in this process. Verified that the command was prevented from running.");
+      return;
+    }
+    assert.equal(await fs.readFile(inside, "utf8"), "changed");
+    assert.equal(await bash.execute({ command: checkEnv }, writeMode), "absent");
+    assert.equal(await bash.execute({ command: "cat inside.txt" }, readMode), "changed");
+    await fs.writeFile(path.join(workspace, "probe.test.mjs"), `
+      import assert from "node:assert/strict";
+      import { readFileSync } from "node:fs";
+      assert.equal(readFileSync("inside.txt", "utf8"), "changed");
+    `);
+    const output = await bash.execute({ command: `${quote(process.execPath)} --test probe.test.mjs` }, writeMode);
+    assert.match(String(output), /probe\.test\.mjs/);
+    await assert.rejects(async () => bash.execute({
+      command: write(path.join(workspace, "not-created")),
+    }, readMode), /operation not permitted|access denied|permission denied/i);
+    await assert.rejects(fs.stat(path.join(workspace, "not-created")), { code: "ENOENT" });
+
+    // Kernel filesystem checks also apply to a child writing through a symlink.
+    await fs.symlink(outside, path.join(workspace, "external-link"));
+    for (const context of [writeMode, readMode]) {
+      await assert.rejects(async () => bash.execute({ command: write("external-link") }, context), /operation not permitted|access denied|permission denied/i);
+      await assert.rejects(fs.stat(outside), { code: "ENOENT" });
+    }
+    const scratch = await bash.execute({ command: 'printf %s "$TMPDIR"' }, readMode);
+    assert.ok(typeof scratch === "string");
+    await assert.rejects(fs.stat(scratch), { code: "ENOENT" });
+
+    server = createServer((socket) => socket.end());
+    const listener = server;
+    await new Promise<void>((resolve, reject) => {
+      listener.once("error", reject);
+      listener.listen(0, "127.0.0.1", resolve);
+    });
+    const address = server.address();
+    assert.ok(address && typeof address !== "string");
+    const connect = node(`
+      const socket = require('node:net').connect(${address.port}, '127.0.0.1');
+      socket.once('connect', () => { console.log('connected'); socket.end(); });
+      socket.once('error', (error) => { console.error(error.code); process.exitCode = 1; });
+    `);
+    assert.equal(await bash.execute({ command: connect }, { cwd: workspace }), "connected");
+    for (const context of [writeMode, readMode]) {
+      await assert.rejects(async () => bash.execute({ command: connect, timeoutMs: 2_000 }, context), /EPERM|EACCES/);
+    }
+    await assert.rejects(async () => bash.execute({
+      command: "echo partial; sleep 3",
+      timeoutMs: 200,
+    }, writeMode), /timed out after 200ms\npartial/);
+  } finally {
+    if (previousSecret === undefined) delete process.env[secretName];
+    else process.env[secretName] = previousSecret;
+    if (previousBashEnv === undefined) delete process.env.BASH_ENV;
+    else process.env.BASH_ENV = previousBashEnv;
+    if (server?.listening) await new Promise<void>((resolve) => server!.close(() => resolve()));
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+}
+
 async function verifyBashToolLifecycleAndAdversarialCases() {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "my-pie-bash-"));
   const subDir = path.join(tmpDir, "nested");
@@ -3257,7 +4874,9 @@ async function verifyModelCatalogAndSeedConfig() {
     "deepseek/deepseek-v4.1-flash-1017",
     "z-ai/glm-5.3-flash",
   ]);
-  assert.deepEqual(byId.get("omlx"), ["Qwen3.6-35B-A3B-4bit", "Qwen3.8-27B-4bit"]);
+  assert.deepEqual(byId.get("omlx"), [
+    "Qwen3.6-35B-A3B-4bit", "Qwen4-35B-A3B-oQ4e-mtp", "Qwen3.8-27B-4bit",
+  ]);
 
   // 2. Availability reflects env keys (local omlx always available; cloud providers need env keys)
   const availNoKeys = getProviderAvailability(seed, {});
@@ -3368,7 +4987,7 @@ async function verifyCatalogEnforcementAndConcurrencyGuards() {
         enabled: true,
         models: [
           { id: "Qwen3.6-35B-A3B-4bit", label: "Qwen 3.6", contextWindow: 32768 },
-          { id: "Qwen3.8-27B-4bit", label: "Qwen 3.8", contextWindow: 65536 },
+          { id: "Qwen4-35B-A3B-oQ4e-mtp", label: "Qwen 4", contextWindow: 65536 },
         ],
       },
       openrouter: {
@@ -3450,8 +5069,8 @@ async function verifyCatalogEnforcementAndConcurrencyGuards() {
     assert.equal(sessionA.getRecord().lastSeq, 0);
 
     // Allowed setModel updates model + catalog contextWindow
-    sessionA.setModel("Qwen3.8-27B-4bit");
-    assert.equal(sessionA.getRecord().model, "Qwen3.8-27B-4bit");
+    sessionA.setModel("Qwen4-35B-A3B-oQ4e-mtp");
+    assert.equal(sessionA.getRecord().model, "Qwen4-35B-A3B-oQ4e-mtp");
     assert.equal(sessionA.contextLimit, 65536);
     assert.equal(sessionA.getRecord().lastSeq, 1);
 
@@ -3463,7 +5082,7 @@ async function verifyCatalogEnforcementAndConcurrencyGuards() {
         sessionA.setModel("Qwen3.6-35B-A3B-4bit");
       }
     });
-    sessionA.setModel("Qwen3.8-27B-4bit");
+    sessionA.setModel("Qwen4-35B-A3B-oQ4e-mtp");
     stopReentrant();
     assert.equal(reentrantDone, true);
     assert.equal(sessionA.getRecord().model, "Qwen3.6-35B-A3B-4bit");
@@ -3513,7 +5132,7 @@ async function verifyCatalogEnforcementAndConcurrencyGuards() {
     const activeTurnA = sessionA.sendMessage("live turn");
     // Connection B must NOT mutate model, provider, or title while A is running
     assert.throws(
-      () => sessionB.setModel("Qwen3.8-27B-4bit"),
+      () => sessionB.setModel("Qwen4-35B-A3B-oQ4e-mtp"),
       /currently running/,
     );
     assert.equal(sessionB.getRecord().model, "Qwen3.6-35B-A3B-4bit");
@@ -3572,7 +5191,7 @@ async function verifyCatalogEnforcementAndConcurrencyGuards() {
     );
     assert.equal(sessionC.getRecord().lastSeq, staleSeqC);
     assert.throws(
-      () => sessionC.setModel("Qwen3.8-27B-4bit"),
+      () => sessionC.setModel("Qwen4-35B-A3B-oQ4e-mtp"),
       /changed in another process/,
     );
     assert.equal(sessionC.getRecord().model, "Qwen3.6-35B-A3B-4bit");
@@ -3594,8 +5213,7 @@ async function verifyCatalogEnforcementAndConcurrencyGuards() {
     const reloadedTurn = await reloadedB.sendMessage("after reload");
     assert.equal(reloadedTurn.ok, true);
 
-    // Verify InMemorySessionStore enforces the exact same requireIdle & expectedLastSeq guards
-    // including the stale setTitle-then-send regression
+    // Verify the stale setTitle-then-send regression also holds for sessions sharing an in-memory store
     const memStore = new InMemorySessionStore();
     const memMgr1 = new SessionManager({
       store: memStore,
@@ -3617,7 +5235,7 @@ async function verifyCatalogEnforcementAndConcurrencyGuards() {
     const memSession2 = memMgr2.getSession(memSession1.id);
     assert.ok(memSession2);
 
-    memSession1.setModel("Qwen3.8-27B-4bit");
+    memSession1.setModel("Qwen4-35B-A3B-oQ4e-mtp");
     assert.throws(
       () => memSession2.setTitle("Stale in-memory rename"),
       /changed in another process/,
@@ -3626,27 +5244,8 @@ async function verifyCatalogEnforcementAndConcurrencyGuards() {
       () => memSession2.sendMessage("stale send after blocked rename"),
       /changed in another process/,
     );
-    assert.equal(memStore.getSession(memSession1.id)?.record.model, "Qwen3.8-27B-4bit");
+    assert.equal(memStore.getSession(memSession1.id)?.record.model, "Qwen4-35B-A3B-oQ4e-mtp");
 
-    memStore.beginRun(memSession1.id, { turnId: "external_turn" });
-    assert.throws(
-      () =>
-        memStore.commitCheckpoint(
-          memSession1.id,
-          { model: "Qwen3.6-35B-A3B-4bit" },
-          undefined,
-          { requireIdle: true },
-        ),
-      /currently running/,
-    );
-    memStore.commitCheckpoint(memSession1.id, { status: "idle" }, {
-      type: "turn_completed",
-      turnId: "external_turn",
-    });
-    assert.throws(
-      () => memStore.beginRun(memSession1.id, { expectedLastSeq: 0 }),
-      /changed in another process/,
-    );
     await memMgr2.close();
     await memMgr1.close();
 
@@ -3679,7 +5278,7 @@ async function verifyCatalogEnforcementAndConcurrencyGuards() {
     });
     failStore.failCommits = true;
     assert.throws(
-      () => failSession.setModel("Qwen3.8-27B-4bit"),
+      () => failSession.setModel("Qwen4-35B-A3B-oQ4e-mtp"),
       /Injected checkpoint failure/,
     );
     assert.equal(failSession.getRecord().model, "Qwen3.6-35B-A3B-4bit");
@@ -3718,6 +5317,13 @@ async function verifyCatalogEnforcementAndConcurrencyGuards() {
     await legacySession.sendMessage("second turn for summary compaction");
     const legacyId = legacySession.id;
 
+    const savedQwen = unrestrictedMgr.createSession({
+      provider: omlxFast,
+      model: "Qwen3.8-27B-4bit",
+      cwd: tmpDir,
+    });
+    await savedQwen.sendMessage("saved Qwen 3.8 history");
+
     // Also persist a cloud session whose provider key will later be removed
     const anthropicSavedMock = makeMock("anthropic");
     const legacyCloudSession = unrestrictedMgr.createSession({
@@ -3728,6 +5334,23 @@ async function verifyCatalogEnforcementAndConcurrencyGuards() {
     await legacyCloudSession.sendMessage("saved anthropic history");
     const legacyCloudId = legacyCloudSession.id;
     await unrestrictedMgr.close();
+
+    const bundledMgr = new SessionManager({
+      store: new SqliteSessionStore(legacyDbPath),
+      modelCatalog: loadModelCatalog({ env: {} }),
+      resolveProvider: () => omlxFast,
+      createTools: () => ({ tools: [], deferredHint: "" }),
+    });
+    try {
+      const resumedQwen = bundledMgr.getSession(savedQwen.id);
+      assert.ok(resumedQwen);
+      const resumedTurn = await resumedQwen.sendMessage("continue with the saved model");
+      assert.equal(resumedTurn.status, "completed");
+      assert.equal(resumedQwen.getRecord().model, "Qwen3.8-27B-4bit");
+      assert.equal(resumedQwen.getMessages().length, 4);
+    } finally {
+      await bundledMgr.close();
+    }
 
     let spyLegacyCalls = 0;
     const spyOmlx: LLMProvider = {
@@ -3768,7 +5391,7 @@ async function verifyCatalogEnforcementAndConcurrencyGuards() {
     );
     assert.equal(resumedLegacy.isRunning, false);
 
-    resumedLegacy.setModel("Qwen3.8-27B-4bit");
+    resumedLegacy.setModel("Qwen4-35B-A3B-oQ4e-mtp");
     assert.equal(resumedLegacy.isCurrentModelAllowed(), true);
     const resumedTurn = await resumedLegacy.sendMessage("works after switching");
     assert.equal(resumedTurn.ok, true);
@@ -3883,7 +5506,7 @@ async function verifyInteractivePickerAndRenderer() {
   const catalog = loadModelCatalog();
 
   // Flow A: open /use with OPENROUTER_API_KEY set (anthropic disabled), choose openrouter,
-  // see cross-provider history warning, press Esc to go back, choose omlx -> Qwen3.8-27B-4bit
+  // see cross-provider history warning, press Esc to go back, choose omlx -> Qwen4-35B-A3B-oQ4e-mtp
   {
     const { input, output, rawHistory, chunks } = createMockTty();
     const pickPromise = pickProviderAndModel({
@@ -3915,7 +5538,7 @@ async function verifyInteractivePickerAndRenderer() {
     input.emit("keypress", "\r", { name: "return" });
     await new Promise((r) => setImmediate(r));
 
-    // In omlx models, cursor starts on current Qwen3.6 -> move down to Qwen3.8 -> confirm
+    // In omlx models, cursor starts on current Qwen3.6 -> move down to Qwen4 -> confirm
     input.emit("keypress", "", { name: "down" });
     input.emit("keypress", "\r", { name: "return" });
 
@@ -3924,7 +5547,7 @@ async function verifyInteractivePickerAndRenderer() {
       status: "confirmed",
       value: {
         providerId: "omlx",
-        model: "Qwen3.8-27B-4bit",
+        model: "Qwen4-35B-A3B-oQ4e-mtp",
       },
     });
     assert.equal(input.isRaw, false, "Raw mode must be restored on exit");
@@ -4307,10 +5930,10 @@ async function verifyInteractivePickerAndRenderer() {
         output: termOut,
       });
       await new Promise((r) => setImmediate(r));
-      termIn.write("\x1b[B\r"); // Down arrow + Enter -> Qwen3.8-27B-4bit
+      termIn.write("\x1b[B\r"); // Down arrow + Enter -> Qwen4-35B-A3B-oQ4e-mtp
       return pickP;
     });
-    assert.deepEqual(picked, { status: "confirmed", value: "Qwen3.8-27B-4bit" });
+    assert.deepEqual(picked, { status: "confirmed", value: "Qwen4-35B-A3B-oQ4e-mtp" });
     assert.equal(termIn.isRaw, false);
     assert.ok(rawModes.includes(true) && rawModes.at(-1) === false);
 
@@ -4360,8 +5983,8 @@ async function verifyInteractivePickerAndRenderer() {
 
   // Configured fallback must NOT label models as "live"
   outChunks.length = 0;
-  renderer.renderModels("omlx", ["Qwen3.6-35B-A3B-4bit", "Qwen3.8-27B-4bit"], "Qwen3.6-35B-A3B-4bit", {
-    allowedModelIds: new Set(["Qwen3.6-35B-A3B-4bit", "Qwen3.8-27B-4bit"]),
+  renderer.renderModels("omlx", ["Qwen3.6-35B-A3B-4bit", "Qwen4-35B-A3B-oQ4e-mtp"], "Qwen3.6-35B-A3B-4bit", {
+    allowedModelIds: new Set(["Qwen3.6-35B-A3B-4bit", "Qwen4-35B-A3B-oQ4e-mtp"]),
     source: "configured",
   });
   const configuredText = stripVTControlCharacters(outChunks.join(""));
@@ -4633,7 +6256,7 @@ async function verifySessionEventOrderingDeleteAndShutdownBehavior() {
     );
     await orderMgr.close();
 
-    // 3. Multi-connection SQLite TOCTOU delete race + InMemory parity + handle retirement
+    // 3. Multi-connection SQLite TOCTOU delete race and handle retirement
     const deleteDbPath = path.join(tmpDir, "delete-race.db");
     const peerStore = new SqliteSessionStore(deleteDbPath);
     let injectCompetingRun = false;
@@ -4702,101 +6325,6 @@ async function verifySessionEventOrderingDeleteAndShutdownBehavior() {
     );
     await racingMgr.close();
     peerStore.close();
-
-    // InMemorySessionStore parity for atomic running-session delete guard
-    const memStore = new InMemorySessionStore();
-    memStore.createSession({
-      id: "ses_mem_running",
-      title: "Running in memory",
-      cwd: tmpDir,
-      providerId: "echo",
-      model: "echo-1",
-      promptCaching: true,
-      contextWindowOverride: null,
-      state: {
-        messages: [],
-        contextTracker: new ContextTracker(8192).snapshotState(),
-      },
-    });
-    memStore.beginRun("ses_mem_running", {
-      turnId: "turn_mem_1",
-      event: { type: "user_message", turnId: "turn_mem_1", content: "in flight" },
-    });
-    assert.throws(
-      () => memStore.deleteSession("ses_mem_running"),
-      /Cannot delete running session/,
-    );
-    assert.ok(memStore.getSession("ses_mem_running"));
-    assert.equal(memStore.getEvents("ses_mem_running").length, 1);
-
-    // Dead-PID crashed session must remain deletable without waiting for a restart
-    // (both SqliteSessionStore and InMemorySessionStore)
-    const deadOwnerPid = 888_777;
-    let deadOwnerAlive = true;
-    const deadPidDbPath = path.join(tmpDir, "dead-pid-delete.db");
-    const deadPidSqlite = new SqliteSessionStore(deadPidDbPath, {
-      ownerPid: deadOwnerPid,
-      isProcessAlive: (pid) => (pid === deadOwnerPid ? deadOwnerAlive : true),
-    });
-    deadPidSqlite.createSession({
-      id: "ses_dead_owner",
-      title: "Crashed run",
-      cwd: tmpDir,
-      providerId: "echo",
-      model: "echo-1",
-      promptCaching: true,
-      contextWindowOverride: null,
-      state: {
-        messages: [],
-        contextTracker: new ContextTracker(8192).snapshotState(),
-      },
-    });
-    deadPidSqlite.beginRun("ses_dead_owner", {
-      turnId: "turn_dead_1",
-      event: { type: "user_message", turnId: "turn_dead_1", content: "crashed" },
-    });
-    assert.throws(
-      () => deadPidSqlite.deleteSession("ses_dead_owner"),
-      /Cannot delete running session/,
-    );
-    deadOwnerAlive = false;
-    assert.equal(
-      deadPidSqlite.deleteSession("ses_dead_owner"),
-      true,
-      "SQLite deleteSession must allow removing an orphaned run whose owner PID is dead",
-    );
-    assert.equal(deadPidSqlite.getSession("ses_dead_owner"), null);
-    assert.equal(deadPidSqlite.getEvents("ses_dead_owner").length, 0);
-    deadPidSqlite.close();
-
-    let deadMemAlive = true;
-    const deadPidMem = new InMemorySessionStore({
-      ownerPid: deadOwnerPid,
-      isProcessAlive: (pid) => (pid === deadOwnerPid ? deadMemAlive : true),
-    });
-    deadPidMem.createSession({
-      id: "ses_dead_mem",
-      title: "Crashed mem run",
-      cwd: tmpDir,
-      providerId: "echo",
-      model: "echo-1",
-      promptCaching: true,
-      contextWindowOverride: null,
-      state: {
-        messages: [],
-        contextTracker: new ContextTracker(8192).snapshotState(),
-      },
-    });
-    deadPidMem.beginRun("ses_dead_mem", {
-      turnId: "turn_dead_mem",
-      event: { type: "user_message", turnId: "turn_dead_mem", content: "crashed" },
-    });
-    deadMemAlive = false;
-    assert.equal(
-      deadPidMem.deleteSession("ses_dead_mem"),
-      true,
-      "InMemory deleteSession must allow removing an orphaned run whose owner PID is dead",
-    );
 
     // 4. Graceful daemon shutdown under load:
     //    (a) `waitForIdle()` and `manager.close()` triggered synchronously from `user_message`
@@ -5034,6 +6562,530 @@ async function verifySessionEventOrderingDeleteAndShutdownBehavior() {
   }
 }
 
+async function verifyArchitectureGuardrails() {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "my-pie-invariants-"));
+  const checker = fileURLToPath(new URL("../scripts/check-invariants.ts", import.meta.url));
+  // Resolve the loader from this checkout even when checking a fixture directory.
+  const loader = import.meta.resolve("tsx");
+  const check = () => execFileSync(process.execPath, ["--import", loader, checker], {
+    cwd: root,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+    timeout: 5_000,
+  });
+
+  try {
+    const src = path.join(root, "src");
+    await fs.mkdir(src);
+    await fs.writeFile(path.join(src, "loop.ts"), '// import "node:http";\nconst example = "chalk";\n');
+    await fs.writeFile(path.join(src, "session.ts"), 'import type { SessionStore } from "./store.js";\n');
+    await fs.writeFile(path.join(src, "tools.ts"), "export const root = (ctx) => ctx.cwd;\n");
+    assert.doesNotThrow(check);
+
+    await fs.appendFile(path.join(src, "loop.ts"), 'import "node:readline/promises";\n');
+    await fs.appendFile(path.join(src, "session.ts"), 'await import("./ui/terminal.js");\nimport "node:sqlite";\n');
+    await fs.appendFile(path.join(src, "tools.ts"), 'process["cwd"]();\n');
+    assert.throws(check, (error: unknown) => {
+      const failure = error as { status: number; stderr: string };
+      assert.equal(failure.status, 1);
+      assert.match(failure.stderr, /src\/loop\.ts:3:1 .*node:readline\/promises/);
+      assert.match(failure.stderr, /src\/session\.ts:2:7 .*ui\/terminal\.js/);
+      assert.match(failure.stderr, /src\/session\.ts:3:1 .*node:sqlite/);
+      assert.match(failure.stderr, /src\/tools\.ts:2:1 .*ctx\.cwd/);
+      return true;
+    });
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+}
+
+async function openSse(url: string, options: RequestInit = {}) {
+  const controller = new AbortController();
+  const response = await fetch(url, {
+    ...options,
+    signal: AbortSignal.any([controller.signal, AbortSignal.timeout(5_000)]),
+  });
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get("content-type") ?? "", /text\/event-stream/);
+  const reader = response.body!.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  return {
+    close: () => controller.abort(),
+    async next(): Promise<SessionEvent | null> {
+      while (!buffer.includes("\n\n")) {
+        const { value, done } = await reader.read();
+        if (done) return null;
+        buffer += decoder.decode(value, { stream: true });
+      }
+      const end = buffer.indexOf("\n\n");
+      const frame = buffer.slice(0, end);
+      buffer = buffer.slice(end + 2);
+      const data = frame.split("\n").find((line) => line.startsWith("data: "));
+      assert.ok(data);
+      const event = JSON.parse(data.slice(6)) as SessionEvent;
+      const cursor = frame.split("\n").find((line) => line.startsWith("id: "));
+      assert.equal(cursor, event.seq === null ? undefined : `id: ${event.seq}`);
+      return event;
+    },
+  };
+}
+
+function daemonPost(url: string, body: unknown) {
+  return fetch(url, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(5_000),
+  });
+}
+
+async function verifyDaemonOwnership() {
+  const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "my-pie-daemon-owner-"));
+  const dbPath = path.join(cwd, "session.db");
+  const alias = path.join(cwd, "alias.db");
+  try {
+    const owner = acquireDaemonLease(dbPath);
+    try {
+      await fs.symlink(dbPath, alias);
+      assert.throws(() => acquireDaemonLease(alias), /already owns this database/);
+      const fault = new DatabaseSync(dbPath);
+      try {
+        fault.exec(`CREATE TRIGGER fail_lease_delete BEFORE DELETE ON local_daemon_owner
+          BEGIN SELECT RAISE(ABORT, 'injected lease release failure'); END`);
+        assert.throws(() => owner.release(), /injected lease release failure/);
+        assert.throws(() => acquireDaemonLease(alias), /already owns this database/);
+      } finally {
+        fault.exec("DROP TRIGGER IF EXISTS fail_lease_delete");
+        fault.close();
+      }
+    } finally {
+      owner.release();
+    }
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.prepare("INSERT INTO local_daemon_owner VALUES (1, ?, 'interrupted')").run(2 ** 30);
+    } finally {
+      db.close();
+    }
+    const recovered = acquireDaemonLease(alias);
+    assert.equal(recovered.dbPath, await fs.realpath(dbPath));
+    recovered.release();
+  } finally {
+    await fs.rm(cwd, { recursive: true, force: true });
+  }
+}
+
+async function verifyLocalDaemon(t: TestContext) {
+  const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "my-pie-daemon-"));
+  const dbPath = path.join(cwd, "session.db");
+  let daemon: LocalDaemon | undefined;
+  let manager: SessionManager | undefined;
+  const streams: Awaited<ReturnType<typeof openSse>>[] = [];
+  const reports: unknown[] = [];
+  const externalPid = process.pid + 1;
+  let externalAlive = true;
+  const provider: LLMProvider = {
+    id: "daemon-fixture",
+    async *streamTurn(request) {
+      const input = request.messages.at(-1);
+      yield { type: "text_delta", text: input?.role === "user" && input.content === "large" ? "X".repeat(2 ** 20) : "running" };
+      request.signal?.throwIfAborted();
+      await new Promise<void>((resolve) => request.signal?.addEventListener("abort", () => resolve(), { once: true }));
+      request.signal?.throwIfAborted();
+    },
+  };
+  try {
+    try {
+      daemon = await startLocalDaemon({
+        dbPath,
+        port: 0,
+        createManager: (file) => manager = new SessionManager({
+          store: new SqliteSessionStore(file, { isProcessAlive: (pid) => pid === externalPid ? externalAlive : true }),
+          resolveProvider: () => provider,
+        }),
+        createSession: (owner) => owner.createSession({ provider, model: "fixture", cwd }),
+        onError: (error) => reports.push(error),
+      });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EPERM" || (error as NodeJS.ErrnoException).code === "EACCES") {
+        // The ownership lease must also be released when listen fails.
+        acquireDaemonLease(dbPath).release();
+        t.skip("This process cannot bind loopback sockets.");
+        return;
+      }
+      throw error;
+    }
+    assert.ok(manager);
+    const create = await daemonPost(`${daemon.url}/sessions`, {});
+    assert.equal(create.status, 201);
+    const { session: { id } } = await create.json() as { session: { id: string } };
+    const session = manager.getSession(id);
+    assert.ok(session);
+    let subscriptions = 0;
+    let released: (() => void) | undefined;
+    const subscribe = session.subscribe.bind(session);
+    t.mock.method(session, "subscribe", (...args: Parameters<typeof subscribe>) => {
+      const unsubscribe = subscribe(...args);
+      subscriptions++;
+      return () => {
+        unsubscribe();
+        subscriptions--;
+        released?.();
+      };
+    });
+    const endpoint = `${daemon.url}/sessions/${id}`;
+    const live = await openSse(`${endpoint}/events`);
+    streams.push(live);
+    const first = await daemonPost(`${endpoint}/messages`, { content: "hold" });
+    assert.equal(first.status, 202);
+    const { turnId } = await first.json() as { turnId: string };
+    assert.equal((await live.next())?.type, "user_message");
+    const iteration = await live.next();
+    assert.equal(iteration?.type, "iteration_start");
+    assert.equal((await live.next())?.type, "text_delta");
+    assert.equal((await daemonPost(`${endpoint}/messages`, { content: "competes" })).status, 409);
+    assert.equal((await daemonPost(`${endpoint}/cancel`, { turnId: "stale" })).status, 409);
+
+    const unsubscribed = new Promise<void>((resolve) => { released = resolve; });
+    live.close();
+    await unsubscribed;
+    assert.equal(subscriptions, 0);
+    assert.equal(session.activeTurnId, turnId);
+
+    const resumed = await openSse(`${endpoint}/events?afterSeq=0`, { headers: { "Last-Event-ID": String(iteration.seq! - 1) } });
+    streams.push(resumed);
+    assert.deepEqual(await resumed.next(), iteration);
+    assert.equal((await daemonPost(`${endpoint}/cancel`, { turnId })).status, 202);
+    const failed = await resumed.next();
+    assert.equal(failed?.type, "turn_failed");
+    assert.equal(failed.turnId, turnId);
+
+    const fault = new DatabaseSync(dbPath);
+    try {
+      fault.exec(`CREATE TRIGGER fail_daemon_claim BEFORE INSERT ON session_events
+        WHEN NEW.type = 'user_message' BEGIN SELECT RAISE(ABORT, 'injected daemon claim failure'); END`);
+      assert.equal((await daemonPost(`${endpoint}/messages`, { content: "write fails" })).status, 500);
+      assert.equal(manager.store.getSession(id)?.record.status, "idle");
+      assert.match(String(reports.pop()), /injected daemon claim failure/);
+      fault.exec("DROP TRIGGER fail_daemon_claim");
+    } finally {
+      fault.close();
+    }
+
+    // A different connection can write larger events than the daemon's HTTP
+    // body limit. Refresh the stale checkpoint without dropping the first SSE.
+    const external = new SqliteSessionStore(dbPath, { ownerPid: externalPid });
+    const externalTurnId = "turn_external_fixture";
+    const largePrompt = "external fixture: " + "🧪".repeat(300_000);
+    try {
+      const externalStart = external.beginRun(id, {
+        turnId: externalTurnId,
+        event: { type: "user_message", turnId: externalTurnId, content: largePrompt },
+      }).event;
+      assert.ok(externalStart);
+      assert.equal((await daemonPost(`${endpoint}/messages`, { content: "external turn still active" })).status, 409);
+      const externalEnd = external.commitCheckpoint(id, { status: "idle" }, {
+        type: "turn_completed", turnId: externalTurnId,
+      }).event;
+      assert.ok(externalEnd);
+
+      const restarted = await daemonPost(`${endpoint}/messages`, { content: "after external turn" });
+      assert.equal(restarted.status, 202);
+      const { turnId: restartedId } = await restarted.json() as { turnId: string };
+      assert.deepEqual(await resumed.next(), externalStart);
+      assert.deepEqual(await resumed.next(), externalEnd);
+      assert.equal((await resumed.next())?.type, "user_message");
+      assert.equal((await resumed.next())?.type, "iteration_start");
+      assert.equal((await resumed.next())?.type, "text_delta");
+      assert.equal((await daemonPost(`${endpoint}/cancel`, { turnId: restartedId })).status, 202);
+      assert.equal((await resumed.next())?.type, "turn_failed");
+
+      const catchUp = await openSse(`${endpoint}/events?afterSeq=0`, { headers: { "Last-Event-ID": String(failed.seq) } });
+      streams.push(catchUp);
+      assert.deepEqual(await catchUp.next(), externalStart);
+      assert.deepEqual(await catchUp.next(), externalEnd);
+      catchUp.close();
+
+      const orphaned = external.beginRun(id, {
+        turnId: "turn_orphaned_fixture",
+        event: { type: "user_message", turnId: "turn_orphaned_fixture", content: "interrupted external turn" },
+      }).event;
+      assert.equal((await daemonPost(`${endpoint}/messages`, { content: "still owned" })).status, 409);
+      externalAlive = false;
+      const afterCrash = await daemonPost(`${endpoint}/messages`, { content: "recover external turn" });
+      assert.equal(afterCrash.status, 202);
+      const { turnId: recoveredId } = await afterCrash.json() as { turnId: string };
+      assert.deepEqual(await resumed.next(), orphaned);
+      const recovered = await resumed.next();
+      assert.equal(recovered?.type, "turn_failed");
+      assert.equal(recovered.turnId, "turn_orphaned_fixture");
+      assert.equal((await resumed.next())?.type, "user_message");
+      assert.equal((await resumed.next())?.type, "iteration_start");
+      assert.equal((await resumed.next())?.type, "text_delta");
+      assert.equal((await daemonPost(`${endpoint}/cancel`, { turnId: recoveredId })).status, 202);
+      assert.equal((await resumed.next())?.type, "turn_failed");
+    } finally {
+      external.close();
+    }
+
+    const latestSeq = manager.store.getSession(id)?.record.lastSeq;
+    const overflow = await openSse(`${endpoint}/events?afterSeq=${latestSeq}`);
+    streams.push(overflow);
+    const pending = await daemonPost(`${endpoint}/messages`, { content: "large" });
+    assert.equal(pending.status, 202);
+    await assert.rejects(async () => {
+      while (await overflow.next()) {
+        // A buffer overflow may terminate the connection before queued frames flush.
+      }
+    }, /terminated|aborted/i);
+    assert.equal(manager.store.getSession(id)?.record.status, "running");
+    assert.deepEqual(reports, []);
+
+    let reenteredClose: Promise<void> | undefined;
+    t.mock.method(manager, "close", () => {
+      reenteredClose = daemon!.close();
+      return Promise.reject(new Error("injected session settlement failure"));
+    }, { times: 1 });
+    const failedClose = daemon.close();
+    await assert.rejects(failedClose, /injected session settlement failure/);
+    assert.equal(reenteredClose, failedClose);
+    assert.throws(() => acquireDaemonLease(dbPath), /already owns this database/);
+
+    const leaseFault = new DatabaseSync(dbPath);
+    try {
+      leaseFault.exec(`CREATE TRIGGER fail_daemon_lease_delete BEFORE DELETE ON local_daemon_owner
+        BEGIN SELECT RAISE(ABORT, 'injected daemon lease cleanup failure'); END`);
+      const close = daemon.close();
+      assert.equal(daemon.close(), close);
+      await assert.rejects(close, /injected daemon lease cleanup failure/);
+      assert.throws(() => acquireDaemonLease(dbPath), /already owns this database/);
+    } finally {
+      leaseFault.exec("DROP TRIGGER IF EXISTS fail_daemon_lease_delete");
+      leaseFault.close();
+    }
+    await daemon.close();
+    acquireDaemonLease(dbPath).release();
+    const reopened = new SqliteSessionStore(dbPath);
+    try {
+      assert.equal(reopened.getSession(id)?.record.status, "idle");
+      assert.equal(reopened.getEvents(id).at(-1)?.type, "turn_failed");
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    for (const stream of streams) stream.close();
+    await daemon?.close();
+    await fs.rm(cwd, { recursive: true, force: true });
+  }
+}
+
+async function verifyDaemonClosesWithGappedSse(t: TestContext) {
+  const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "my-pie-sse-shutdown-"));
+  const dbPath = path.join(cwd, "sessions.db");
+  const reports: unknown[] = [];
+  let manager: SessionManager | undefined;
+  let daemon: LocalDaemon | undefined;
+  let sse: Awaited<ReturnType<typeof openSse>> | undefined;
+  let finish!: () => void;
+  const held = new Promise<void>((resolve) => { finish = resolve; });
+  const provider: LLMProvider = {
+    id: "gapped-sse",
+    async *streamTurn() {
+      yield { type: "text_delta", text: "hold" };
+      await held;
+    },
+  };
+  try {
+    try {
+      daemon = await startLocalDaemon({
+        dbPath,
+        port: 0,
+        createManager: (file) => manager = new SessionManager({ store: new SqliteSessionStore(file) }),
+        createSession: (owner) => owner.createSession({ cwd, provider, model: "fixture" }),
+        onError: (error) => reports.push(error),
+      });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EPERM" || (error as NodeJS.ErrnoException).code === "EACCES") {
+        t.skip("This process cannot bind loopback sockets.");
+        return;
+      }
+      throw error;
+    }
+    assert.ok(manager);
+    const closeManager = manager.close.bind(manager);
+    t.mock.method(manager, "close", () => closeManager({ timeoutMs: 15 }));
+    const creation = await daemonPost(`${daemon.url}/sessions`, {});
+    assert.equal(creation.status, 201);
+    const { session: { id } } = await creation.json() as { session: { id: string } };
+    const endpoint = `${daemon.url}/sessions/${id}`;
+    sse = await openSse(`${endpoint}/events`);
+    const accepted = await daemonPost(`${endpoint}/messages`, { content: "hold" });
+    assert.equal(accepted.status, 202);
+    const { turnId } = await accepted.json() as { turnId: string };
+    assert.equal((await sse.next())?.type, "user_message");
+    const last = await sse.next();
+    assert.equal(last?.type, "iteration_start");
+    assert.equal((await sse.next())?.type, "text_delta");
+
+    // Persist an event outside the publisher so the shutdown terminal event triggers replay.
+    const gap = manager.store.appendEvent(id, { type: "iteration_start", turnId, iteration: 2 });
+    assert.equal(gap.seq, last.seq + 1);
+    await daemon.close();
+    assert.equal(daemon.didForceClose, true);
+    assert.deepEqual(reports, []);
+
+    const reopened = new SqliteSessionStore(dbPath);
+    try {
+      assert.equal(reopened.getEvents(id).at(-1)?.type, "turn_failed");
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    finish();
+    sse?.close();
+    await daemon?.close();
+    await fs.rm(cwd, { recursive: true, force: true });
+  }
+}
+
+const unresponsiveProviderFixture = `
+  import { SessionManager } from ${JSON.stringify(new URL("./session.ts", import.meta.url).href)};
+  import { SqliteSessionStore } from ${JSON.stringify(new URL("./store.ts", import.meta.url).href)};
+  if (process.argv.includes("force close after failed rollback")) {
+    const commit = SqliteSessionStore.prototype.commitCheckpoint;
+    let failedOnce = false;
+    SqliteSessionStore.prototype.commitCheckpoint = function(id, patch, event, options) {
+      if (event?.type === "turn_failed" && !failedOnce) {
+        failedOnce = true;
+        throw new Error("fixture rollback failed once");
+      }
+      return commit.call(this, id, patch, event, options);
+    };
+  }
+  const createSession = SessionManager.prototype.createSession;
+  SessionManager.prototype.createSession = function(options) {
+    return createSession.call(this, { ...options, provider: {
+      id: "omlx",
+      async *streamTurn() {
+        yield { type: "text_delta", text: "unresponsive provider" };
+        if (process.argv.includes("force close after failed rollback")) {
+          setTimeout(() => {}, 30_000);
+          throw new Error("fixture provider failed");
+        }
+        await new Promise(resolve => setTimeout(resolve, 30_000));
+      },
+    } });
+  };
+  const close = SessionManager.prototype.close;
+  SessionManager.prototype.close = function() {
+    if (process.argv.includes("force shutdown with failing checkpoint")) {
+      console.error("fixture shutdown attempt");
+    }
+    return close.call(this, { timeoutMs: 50 });
+  };
+`;
+
+async function verifyDaemonSigterm(
+  t: TestContext,
+  mode: "cooperative" | "unresponsive" | "failing-checkpoint" = "cooperative",
+) {
+  const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "my-pie-daemon-signal-"));
+  const fixture = path.join(cwd, "provider.mjs");
+  const config = path.join(cwd, "models.json");
+  const dbPath = path.join(cwd, "session.db");
+  const cli = fileURLToPath(new URL("./index.ts", import.meta.url));
+  await fs.writeFile(config, JSON.stringify({ providers: { omlx: { models: ["daemon-fixture"] } } }));
+  await fs.writeFile(fixture, mode !== "cooperative" ? unresponsiveProviderFixture : `
+    globalThis.fetch = async (url, options) => {
+      if (String(url) !== "https://daemon.fixture.invalid/v1/chat/completions") throw new Error("Unexpected network call");
+      return new Response(new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('data: {"choices":[{"index":0,"delta":{"content":"streaming"},"finish_reason":null}]}\\n\\n'));
+          options.signal.addEventListener("abort", () => controller.error(options.signal.reason), { once: true });
+        }
+      }), { headers: { "content-type": "text/event-stream" } });
+    };
+  `);
+  const child = spawn(process.execPath, [
+    "--import", import.meta.resolve("tsx"), "--import", fixture, cli,
+    "serve", "--port", "0", "--db", dbPath, "--config", config, "--cwd", cwd,
+  ], {
+    cwd,
+    env: { PATH: process.env.PATH, PROVIDER: "omlx", MODEL: "daemon-fixture", OMLX_BASE_URL: "https://daemon.fixture.invalid/v1" },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let stderr = "";
+  child.stderr.setEncoding("utf8").on("data", (chunk: string) => { stderr += chunk; });
+  const lines = createInterface({ input: child.stdout });
+  const closed = new Promise<number | null>((resolve, reject) => {
+    child.once("error", reject);
+    child.once("close", resolve);
+  });
+  const guard = setTimeout(() => child.kill("SIGKILL"), 10_000);
+  let stream: Awaited<ReturnType<typeof openSse>> | undefined;
+  let fault: DatabaseSync | undefined;
+  try {
+    const line = await Promise.race([
+      new Promise<string>((resolve) => lines.once("line", resolve)),
+      closed.then(() => undefined),
+    ]);
+    if (!line && /listen (EPERM|EACCES)/.test(stderr)) {
+      t.skip("This process cannot bind loopback sockets.");
+      return;
+    }
+    assert.ok(line, stderr);
+    const { url } = JSON.parse(line) as { url: string };
+    const creation = await daemonPost(`${url}/sessions`, {});
+    assert.equal(creation.status, 201);
+    const { session: { id } } = await creation.json() as { session: { id: string } };
+    const endpoint = `${url}/sessions/${id}`;
+    stream = await openSse(`${endpoint}/events`);
+    const accepted = await daemonPost(`${endpoint}/messages`, { content: "hold for SIGTERM" });
+    assert.equal(accepted.status, 202);
+    const { turnId } = await accepted.json() as { turnId: string };
+    assert.equal((await stream.next())?.type, "user_message");
+    assert.equal((await stream.next())?.type, "iteration_start");
+    assert.equal((await stream.next())?.type, "text_delta");
+    if (mode === "failing-checkpoint") {
+      fault = new DatabaseSync(dbPath);
+      fault.exec(`CREATE TRIGGER fail_daemon_shutdown BEFORE INSERT ON session_events
+        WHEN NEW.type = 'turn_failed' BEGIN SELECT RAISE(ABORT, 'injected daemon shutdown failure'); END`);
+    }
+    assert.ok(child.kill("SIGTERM"));
+    assert.equal(await closed, fault ? 1 : 143, stderr);
+    assert.doesNotMatch(stderr, /database is not open/i);
+    const persisted = new SqliteSessionStore(dbPath);
+    try {
+      if (fault) {
+        assert.match(stderr, /injected daemon shutdown failure/);
+        assert.equal(persisted.getSessionRecord(id)?.status, "running");
+        fault.exec("DROP TRIGGER fail_daemon_shutdown");
+        assert.equal(persisted.recoverInterruptedSessions(), 1);
+      }
+      const snapshot = persisted.getSession(id);
+      assert.equal(snapshot?.record.status, "idle");
+      assert.deepEqual(snapshot?.state.messages, []);
+      const terminal = persisted.getEvents(id).at(-1);
+      assert.equal(terminal?.type, "turn_failed");
+      assert.equal(terminal.turnId, turnId);
+      assert.equal(terminal.aborted, true);
+      if (mode === "unresponsive") assert.match(terminal.error, /session shutdown/);
+    } finally {
+      persisted.close();
+    }
+    acquireDaemonLease(dbPath).release();
+  } finally {
+    clearTimeout(guard);
+    stream?.close();
+    fault?.close();
+    lines.close();
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    await closed.catch(() => undefined);
+    await fs.rm(cwd, { recursive: true, force: true });
+  }
+}
+
 function verifyCliHelp() {
   const cli = fileURLToPath(new URL("./index.ts", import.meta.url));
   const help = execFileSync(process.execPath, ["--import", "tsx", cli, "--help"], {
@@ -5042,18 +7094,810 @@ function verifyCliHelp() {
   });
   assert.match(help, /^Usage: my-pie \[options\]/m);
   assert.match(help, /--config <path>.*bundled models\.json/);
+  assert.match(help, /--sandbox <mode>.*read-only or workspace-write/);
+  assert.match(help, /my-pie exec --json/);
+}
+
+async function verifyJsonlExec() {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "my-pie-jsonl-"));
+  const cli = fileURLToPath(new URL("./index.ts", import.meta.url));
+  const loader = import.meta.resolve("tsx");
+  const configPath = path.join(tmpDir, "models.json");
+  const fixture = path.join(tmpDir, "fetch-fixture.mjs");
+  const unresponsiveFixture = path.join(tmpDir, "unresponsive-fixture.mjs");
+  const dbPath = path.join(tmpDir, "shared.sqlite");
+  const defaultDbPath = path.join(tmpDir, "should-not-exist.sqlite");
+  const envPath = path.join(tmpDir, ".env");
+  const fixtureModel = "jsonl-fixture";
+  const children = new Set<ReturnType<typeof spawn>>();
+
+  function launch(args: string[], options: {
+    promptInput?: string;
+    stdout?: "stall" | "closed";
+    stallStderr?: boolean;
+    unresponsive?: boolean;
+    onRecord?: (record: JsonlRecord, child: ReturnType<typeof spawn>) => void;
+  } = {}) {
+    const child = spawn(
+      process.execPath,
+      ["--import", loader, "--import", options.unresponsive ? unresponsiveFixture : fixture,
+        cli, "exec", "--json", "--config", configPath, ...args],
+      {
+        cwd: tmpDir,
+        env: {
+          PATH: process.env.PATH,
+          PROVIDER: "omlx",
+          MODEL: fixtureModel,
+          OMLX_BASE_URL: "https://fixture.invalid/v1",
+          MY_PIE_DB_PATH: defaultDbPath,
+          DOTENV_CONFIG_PATH: envPath,
+          DOTENV_CONFIG_DEBUG: "1",
+          TURN_TIMEOUT_MS: "10000",
+        },
+        stdio: ["pipe", "pipe", "pipe"],
+      },
+    );
+    children.add(child);
+    child.stdin.end(options.promptInput);
+    child.stderr.setEncoding("utf8");
+    let diagnostics = "";
+    if (!options.stallStderr) child.stderr.on("data", (chunk: string) => { diagnostics += chunk; });
+    const records: JsonlRecord[] = [];
+    if (options.stdout === "closed") child.stdout.destroy();
+    const lines = options.stdout
+      ? undefined
+      : createInterface({ input: child.stdout, crlfDelay: Infinity });
+
+    return new Promise<{ records: JsonlRecord[]; code: number | null; diagnostics: string }>((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        child.kill("SIGKILL");
+        reject(new Error(`JSONL subprocess timed out: ${diagnostics}`));
+      }, 6_000);
+
+      child.once("error", reject);
+      lines?.on("line", (line) => {
+        try {
+          const record = JSON.parse(line) as JsonlRecord;
+          assert.equal(record.version, 1);
+          assert.ok(record.type === "event" || record.type === "result");
+          records.push(record);
+          options.onRecord?.(record, child);
+        } catch (err) {
+          child.kill("SIGKILL");
+          reject(err);
+        }
+      });
+      child.once("close", (code, signal) => {
+        clearTimeout(timeout);
+        children.delete(child);
+        lines?.close();
+        if (signal) reject(new Error(`JSONL subprocess exited on ${signal}: ${diagnostics}`));
+        else resolve({ records, code, diagnostics });
+      });
+    });
+  }
+
+  const resultOf = (records: JsonlRecord[]) => {
+    assert.equal(records.filter((record) => record.type === "result").length, 1);
+    const result = records.at(-1);
+    assert.equal(result?.type, "result");
+    assert.equal(result.providerId, "omlx");
+    assert.equal(result.model, fixtureModel);
+    return result;
+  };
+
+  try {
+    await fs.writeFile(configPath, JSON.stringify({ providers: { omlx: { models: [fixtureModel] } } }));
+    await fs.writeFile(envPath, "MODEL=unused\n");
+    await fs.writeFile(unresponsiveFixture, unresponsiveProviderFixture);
+    await fs.writeFile(fixture, `
+      globalThis.fetch = async (url, options) => {
+        if (String(url) !== "https://fixture.invalid/v1/chat/completions") {
+          throw new Error("Unexpected provider URL " + url);
+        }
+        const request = JSON.parse(options.body);
+        if (request.model !== "${fixtureModel}") throw new Error("Unexpected model " + request.model);
+        const prompt = request.messages.findLast((message) => message.role === "user").content;
+        console.log("Fixture diagnostic");
+        const encoder = new TextEncoder();
+        const frame = (delta, finish_reason) => encoder.encode("data: " + JSON.stringify({
+          id: "fixture", object: "chat.completion.chunk", created: 1, model: request.model,
+          choices: [{ index: 0, delta, finish_reason }],
+        }) + "\\n\\n");
+        if (prompt === "read-only write" && !request.messages.some((message) => message.role === "tool")) {
+          return new Response(new ReadableStream({
+            start(controller) {
+              controller.enqueue(frame({ tool_calls: [{
+                index: 0,
+                id: "call_read_only",
+                type: "function",
+                function: { name: "write_file", arguments: JSON.stringify({ path: "not-created.txt", content: "unexpected" }) },
+              }] }, "tool_calls"));
+              controller.enqueue(encoder.encode("data: [DONE]\\n\\n"));
+              controller.close();
+            },
+          }), { headers: { "Content-Type": "text/event-stream" } });
+        }
+        if (prompt === "flood" || prompt === "flood both pipes") {
+          if (prompt === "flood both pipes") process.stderr.write("x".repeat(4 * 1024 * 1024));
+          const delta = frame({ content: "x".repeat(64 * 1024) }, null);
+          let remaining = 128;
+          return new Response(new ReadableStream({
+            pull(controller) {
+              if (remaining-- > 0) controller.enqueue(delta);
+              else controller.close();
+            },
+          }), { headers: { "Content-Type": "text/event-stream" } });
+        }
+        if (prompt === "late cancel") {
+          const write = process.stdout.write;
+          process.stdout.write = function(chunk, ...args) {
+            const result = write.call(this, chunk, ...args);
+            if (typeof chunk === "string" && chunk.includes('"type":"turn_end"')) {
+              process.emit("SIGINT", "SIGINT");
+              process.emit("SIGTERM", "SIGTERM");
+            }
+            return result;
+          };
+        }
+        return new Response(new ReadableStream({
+          start(controller) {
+            controller.enqueue(frame({ role: "assistant", content: "first line\\nsecond line" }, null));
+            if (prompt === "hold") {
+              options.signal.addEventListener("abort", () => {
+                controller.error(options.signal.reason);
+              }, { once: true });
+              return;
+            }
+            controller.enqueue(frame({}, prompt === "incomplete" ? "length" : "stop"));
+            controller.enqueue(encoder.encode("data: [DONE]\\n\\n"));
+            controller.close();
+          },
+        }), { headers: { "Content-Type": "text/event-stream" } });
+      };
+    `);
+
+    const completed = await launch(["--ephemeral", "--", "-literal prompt"]);
+    assert.equal(completed.code, 0, completed.diagnostics);
+    assert.match(completed.diagnostics, /Fixture diagnostic/);
+    const completedResult = resultOf(completed.records);
+    assert.equal(completedResult.outcome.status, "completed");
+    const completedEvents = completed.records.flatMap((record) => record.type === "event" ? [record.event] : []);
+    assert.deepEqual(completedEvents.map((event) => event.type), [
+      "user_message", "iteration_start", "text_delta", "assistant_message", "turn_end", "turn_completed",
+    ]);
+    const opening = completedEvents[0];
+    const delta = completedEvents[2];
+    assert.equal(opening?.type, "user_message");
+    assert.equal(opening.content, "-literal prompt");
+    assert.equal(opening.turnId, completedResult.outcome.turnId);
+    assert.equal(delta?.type, "text_delta");
+    assert.equal(delta.text, "first line\nsecond line");
+    assert.equal(delta.seq, null);
+    assert.deepEqual(completedEvents.flatMap((event) => event.seq === null ? [] : [event.seq]), [1, 2, 3, 4, 5]);
+    assert.ok(completedEvents.every((event) => event.sessionId === completedResult.sessionId));
+
+    const incomplete = await launch([], { promptInput: "  incomplete\n" });
+    assert.equal(incomplete.code, 2);
+    const incompleteOutcome = resultOf(incomplete.records).outcome;
+    assert.equal(incompleteOutcome.status, "incomplete");
+    assert.equal(incompleteOutcome.cause, "max_tokens");
+    await assert.rejects(fs.access(defaultDbPath), { code: "ENOENT" });
+
+    const missingInput = await launch([], { promptInput: " \n" });
+    assert.equal(missingInput.code, 1);
+    assert.deepEqual(missingInput.records, []);
+    assert.match(missingInput.diagnostics, /non-empty prompt/);
+    const missingConfig = await launch(["--config", path.join(tmpDir, "missing.json"), "prompt"]);
+    assert.equal(missingConfig.code, 1);
+    assert.deepEqual(missingConfig.records, []);
+    assert.match(missingConfig.diagnostics, /Failed to read model config/);
+    const help = await launch(["--help"]);
+    assert.equal(help.code, 0);
+    assert.deepEqual(help.records, []);
+    assert.match(help.diagnostics, /my-pie exec --json/);
+
+    const brokenPipe = await launch(["closed pipe"], { stdout: "closed" });
+    assert.equal(brokenPipe.code, 1, brokenPipe.diagnostics);
+    assert.match(brokenPipe.diagnostics, /broken pipe|EPIPE|ECONNRESET/i);
+    const blockedPipe = await launch(["flood"], { stdout: "stall" });
+    assert.equal(blockedPipe.code, 1, blockedPipe.diagnostics);
+    assert.match(blockedPipe.diagnostics, /4 MiB pending output limit/);
+    const blockedPipes = await launch(["flood both pipes"], { stdout: "stall", stallStderr: true });
+    assert.equal(blockedPipes.code, 1);
+
+    const workspace = path.join(tmpDir, "workspace");
+    await fs.mkdir(workspace);
+    const readOnly = await launch(["--sandbox=read-only", "--cwd", workspace, "read-only write"]);
+    assert.equal(readOnly.code, 0, readOnly.diagnostics);
+    assert.ok(readOnly.records.some((record) => record.type === "event" &&
+      record.event.type === "tool_end" && record.event.denial?.toolName === "write_file"));
+    await assert.rejects(fs.stat(path.join(workspace, "not-created.txt")), { code: "ENOENT" });
+
+    new SqliteSessionStore(dbPath).close();
+    let heldChild: ReturnType<typeof spawn> | undefined;
+    let resolveStreamed!: () => void;
+    const streamed = new Promise<void>((resolve) => { resolveStreamed = resolve; });
+    const held = launch(["--db", dbPath, "--cwd", workspace, "hold"], {
+      onRecord(record, child) {
+        if (record.type === "event" && record.event.type === "text_delta") {
+          heldChild = child;
+          resolveStreamed();
+        }
+      },
+    });
+    await Promise.race([
+      streamed,
+      held.then(() => { throw new Error("Holding JSONL subprocess exited before streaming"); }),
+    ]);
+    const concurrent = await launch(["--db", dbPath, "concurrent"]);
+    assert.equal(concurrent.code, 0, concurrent.diagnostics);
+    assert.ok(heldChild?.kill("SIGTERM"));
+    const cancelled = await held;
+    assert.equal(cancelled.code, 143, cancelled.diagnostics);
+    const cancelledResult = resultOf(cancelled.records);
+    assert.equal(cancelledResult.outcome.status, "cancelled");
+    assert.notEqual(resultOf(concurrent.records).sessionId, cancelledResult.sessionId);
+
+    const interrupted = await launch(["hold"], {
+      onRecord(record, child) {
+        if (record.type === "event" && record.event.type === "text_delta") child.kill("SIGINT");
+      },
+    });
+    assert.equal(interrupted.code, 130);
+    assert.equal(resultOf(interrupted.records).outcome.status, "cancelled");
+
+    const lateCancellation = await launch(["late cancel"]);
+    assert.equal(lateCancellation.code, 130);
+    assert.equal(resultOf(lateCancellation.records).outcome.status, "cancelled");
+
+    const forced = await launch(["--db", dbPath, "force shutdown"], {
+      unresponsive: true,
+      onRecord(record, child) {
+        if (record.type === "event" && record.event.type === "text_delta") child.kill("SIGTERM");
+      },
+    });
+    assert.equal(forced.code, 143, forced.diagnostics);
+    const forcedResult = resultOf(forced.records);
+    assert.equal(forcedResult.outcome.status, "cancelled");
+    assert.match(forcedResult.outcome.error, /session shutdown/);
+
+    const forcedFailure = await launch(["--db", dbPath, "force close after failed rollback"], { unresponsive: true });
+    assert.equal(forcedFailure.code, 1, forcedFailure.diagnostics);
+    const forcedFailureResult = resultOf(forcedFailure.records);
+    assert.equal(forcedFailureResult.outcome.status, "failed");
+    assert.match(forcedFailure.diagnostics, /fixture rollback failed once/);
+    assert.equal(forcedFailure.records.at(-2)?.type, "event");
+    assert.ok(forcedFailure.records.some((record) => record.type === "event" && record.event.type === "turn_failed"));
+
+    const shutdownFaultDb = new DatabaseSync(dbPath);
+    try {
+      shutdownFaultDb.exec(`CREATE TRIGGER fail_jsonl_shutdown BEFORE INSERT ON session_events
+        WHEN NEW.type = 'turn_failed' BEGIN SELECT RAISE(ABORT, 'injected JSONL shutdown failure'); END`);
+      const failedShutdown = await launch(["--db", dbPath, "force shutdown with failing checkpoint"], {
+        unresponsive: true,
+        onRecord(record, child) {
+          if (record.type === "event" && record.event.type === "text_delta") child.kill("SIGTERM");
+        },
+      });
+      assert.equal(failedShutdown.code, 1, failedShutdown.diagnostics);
+      assert.equal(failedShutdown.diagnostics.match(/fixture shutdown attempt/g)?.length, 1);
+      assert.match(failedShutdown.diagnostics, /injected JSONL shutdown failure/);
+      assert.doesNotMatch(failedShutdown.diagnostics, /UnhandledPromiseRejection|database is not open/);
+      assert.equal(failedShutdown.records.some((record) => record.type === "result"), false);
+    } finally {
+      shutdownFaultDb.exec("DROP TRIGGER IF EXISTS fail_jsonl_shutdown");
+      shutdownFaultDb.close();
+    }
+
+    const sessionStore = new SqliteSessionStore(dbPath);
+    try {
+      assert.equal(sessionStore.getSessionRecord(forcedResult.sessionId)?.status, "idle");
+      assert.equal(sessionStore.getEvents(forcedResult.sessionId).at(-1)?.type, "turn_failed");
+      assert.equal(sessionStore.getSessionRecord(forcedFailureResult.sessionId)?.status, "idle");
+      const persisted = sessionStore.getSession(cancelledResult.sessionId);
+      assert.equal(persisted?.record.cwd, workspace);
+      assert.equal(persisted.record.status, "idle");
+      assert.deepEqual(persisted.state.messages, []);
+      const terminalEvent = sessionStore.getEvents(cancelledResult.sessionId).at(-1);
+      assert.equal(terminalEvent?.type, "turn_failed");
+      assert.equal(terminalEvent.turnId, cancelledResult.outcome.turnId);
+      assert.equal(terminalEvent.rolledBack, true);
+    } finally {
+      sessionStore.close();
+    }
+
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.exec(`
+        CREATE TRIGGER reject_completion BEFORE INSERT ON session_events
+        WHEN NEW.type = 'turn_completed'
+        BEGIN SELECT RAISE(ABORT, 'injected terminal write failure'); END;
+      `);
+    } finally {
+      db.close();
+    }
+    const writeFailure = await launch(["--db", dbPath, "write failure"]);
+    assert.equal(writeFailure.code, 1);
+    assert.match(writeFailure.diagnostics, /injected terminal write failure/);
+    const failureResult = resultOf(writeFailure.records);
+    assert.equal(failureResult.outcome.status, "failed");
+    const emitted = writeFailure.records.at(-2);
+    assert.equal(emitted?.type, "event");
+    assert.equal(emitted.event.type, "turn_failed");
+    assert.equal(emitted.event.rolledBack, true);
+  } finally {
+    for (const child of children) child.kill("SIGKILL");
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+}
+
+async function verifyScopedFileRestoreExperiment() {
+  const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "my-pie-file-restore-"));
+  const tools = createCoreTools();
+  const writeFile = tools.find((tool) => tool.name === "write_file");
+  const editFile = tools.find((tool) => tool.name === "edit_file");
+  const bash = tools.find((tool) => tool.name === "bash");
+  assert.ok(writeFile?.execute && editFile?.execute && bash?.execute);
+  const effects: Parameters<typeof previewScopedFileRestore>[1][number][] = [];
+  const checkpoints: FileCheckpoint[] = [];
+  const read = (file: string) => fs.readFile(path.join(cwd, file), "utf8");
+  const write = (file: string, content: string) => fs.writeFile(path.join(cwd, file), content);
+
+  const capture = async (file: string, content: string, replace?: string) => {
+    const invocationId = String(effects.length + 1);
+    const before = await readFileImage(cwd, file);
+    if (replace) {
+      await editFile.execute({ path: file, target: replace, replacement: content, replaceAll: false }, { cwd });
+    } else {
+      await writeFile.execute({ path: file, content }, { cwd });
+    }
+    const after = await readFileImage(cwd, file);
+    assert.ok(after);
+    checkpoints.push({ invocationId, before, after });
+    effects.push({
+      invocationId,
+      tool: replace ? "edit_file" : "write_file",
+      action: { kind: "file", requestedPath: file },
+      status: "confirmed",
+    });
+  };
+
+  try {
+    await capture("created.txt", "agent created");
+    await write("edited.txt", "original");
+    await fs.chmod(path.join(cwd, "edited.txt"), 0o751);
+    await capture("edited.txt", "one", "original");
+    await capture("edited.txt", "two", "one");
+    await capture("user.txt", "agent");
+    await write("user.txt", "user changes");
+    await capture("late-edit.txt", "agent");
+    await write("failure.txt", "original");
+    await capture("failure.txt", "agent", "original");
+    await capture("remaining.txt", "agent");
+    await bash.execute({ command: "printf shell-only > shell.txt" }, { cwd });
+    effects.push({ invocationId: "bash", tool: "bash", action: { kind: "command" }, status: "possible" });
+
+    const preview = await previewScopedFileRestore(cwd, effects, checkpoints);
+    assert.deepEqual(preview.entries.filter((entry) => entry.status === "ready").map(({ path, operation }) => [path, operation]), [
+      ["created.txt", "remove"],
+      ["edited.txt", "replace"],
+      ["late-edit.txt", "remove"],
+      ["failure.txt", "replace"],
+      ["remaining.txt", "remove"],
+    ]);
+    assert.equal(preview.entries.find((entry) => entry.path === "user.txt")?.status, "conflict");
+    assert.ok(preview.entries.some((entry) => entry.status === "skipped" && entry.invocationId === "bash"));
+    assert.equal(await read("created.txt"), "agent created", "Preview must leave all files intact");
+    assert.equal(await read("edited.txt"), "two");
+
+    const result = await preview.apply({
+      async beforeCommit(file) {
+        if (file === "created.txt") {
+          await assert.rejects(preview.apply(), { code: "EEXIST" });
+        } else if (file === "late-edit.txt") {
+          await write(file, "late user changes");
+        } else if (file === "failure.txt") {
+          throw new Error("Injected failure publishing the staged restore");
+        }
+      },
+    });
+    assert.deepEqual(result.entries.map(({ path, status }) => [path, status]), [
+      ["created.txt", "applied"],
+      ["edited.txt", "applied"],
+      ["late-edit.txt", "conflict"],
+      ["failure.txt", "failed"],
+      ["remaining.txt", "not_applied"],
+    ]);
+    assert.deepEqual(result.cleanupErrors, []);
+    await assert.rejects(read("created.txt"), { code: "ENOENT" });
+    assert.equal(await read("edited.txt"), "original");
+    assert.equal((await fs.stat(path.join(cwd, "edited.txt"))).mode & 0o777, 0o751);
+    assert.equal(await read("user.txt"), "user changes");
+    assert.equal(await read("late-edit.txt"), "late user changes");
+    assert.equal(await read("failure.txt"), "agent");
+    assert.equal(await read("remaining.txt"), "agent");
+    assert.equal(await read("shell.txt"), "shell-only");
+    assert.equal((await fs.readdir(cwd)).some((file) => file.startsWith(".my-pie-restore")), false);
+
+    const afterPartialFailure = await previewScopedFileRestore(cwd, effects, checkpoints);
+    const controller = new AbortController();
+    const cancelled = await afterPartialFailure.apply({
+      signal: controller.signal,
+      beforeCommit: () => controller.abort(),
+    });
+    assert.ok(cancelled.entries.length > 0);
+    assert.ok(cancelled.entries.every((entry) => entry.status === "not_applied"));
+    assert.deepEqual(cancelled.cleanupErrors, []);
+    assert.equal(await read("failure.txt"), "agent");
+    assert.equal(await read("remaining.txt"), "agent");
+    assert.equal((await fs.readdir(cwd)).some((file) => file.startsWith(".my-pie-restore")), false);
+  } finally {
+    await fs.rm(cwd, { recursive: true, force: true });
+  }
+}
+
+async function verifyToolOutputReferences() {
+  const workspace = await fs.mkdtemp(path.join(os.tmpdir(), "my-pie-output-ref-"));
+  const dbPath = path.join(workspace, "sessions.db");
+  const original = "original observation ".repeat(220) + "final marker";
+  const huge = "overflow ".repeat(20_000);
+  const provider: LLMProvider = {
+    id: "output-ref-fixture",
+    async *streamTurn(request) {
+      const latest = request.messages.at(-1);
+      assert.ok(latest);
+      const toolCalls = latest.role !== "user"
+        ? []
+        : latest.content === "capture bash output"
+          ? [{ id: "observe", name: "bash", input: { command: "printf x >> counter; cat observed.txt" } }]
+          : latest.content === "capture oversized output"
+            ? [{ id: "oversize", name: "oversize_fixture", input: {} }]
+            : [{ id: "retrieve", name: "read_file", input: { path: latest.content } }];
+      yield {
+        type: "response_complete",
+        assistantMessage: { role: "assistant", text: toolCalls.length ? "" : "Done.", toolCalls },
+        stopReason: toolCalls.length ? "tool_use" : "end_turn",
+        usage: ZERO_USAGE,
+      };
+    },
+  };
+  const createManager = (store: SqliteSessionStore) => new SessionManager({
+    store,
+    resolveProvider: () => provider,
+    createTools: () => ({
+      tools: [
+        ...createCoreTools(),
+        defineTool({
+          name: "oversize_fixture",
+          description: "Returns a large text fixture.",
+          access: "read",
+          inputSchema: z.object({}),
+          execute: () => huge,
+        }),
+      ],
+      deferredHint: "",
+    }),
+  });
+  const createSession = (manager: SessionManager) => manager.createSession({
+    provider, model: "fixture", cwd: workspace, contextWindowOverride: 1_000_000,
+  });
+  let manager = createManager(new SqliteSessionStore(dbPath));
+  try {
+    await fs.writeFile(path.join(workspace, "observed.txt"), original);
+    const session = createSession(manager);
+    const other = createSession(manager);
+    const peer = new SqliteSessionStore(dbPath, { ownerPid: process.pid + 1 });
+    let captureAtCallback: ReturnType<SqliteSessionStore["getToolOutput"]> = null;
+    let crossOwnerRejected = false;
+    const unsubscribe = session.subscribe((event) => {
+      if (event.type !== "tool_end" || !event.outputRef) return;
+      captureAtCallback = peer.getToolOutput(session.id, event.outputRef);
+      try {
+        peer.appendEvent(session.id, { ...event, outputRef: "forged" }, {
+          ref: "forged", output: "wrong connection", truncated: false,
+        });
+      } catch {
+        crossOwnerRejected = true;
+      }
+    });
+    let ref: string;
+    try {
+      assert.equal((await session.sendMessage("capture bash output")).status, "completed");
+      const event = session.getEvents().find((item) => item.type === "tool_end");
+      assert.equal(event?.type, "tool_end");
+      assert.ok(event.outputRef);
+      ref = event.outputRef;
+      assert.match(event.output, /preview clipped/);
+      assert.doesNotMatch(event.output, /final marker/);
+      assert.deepEqual(captureAtCallback, { ref, output: original, truncated: false });
+      assert.equal(crossOwnerRejected, true);
+      assert.equal(peer.getToolOutput(other.id, ref), null);
+    } finally {
+      unsubscribe();
+      peer.close();
+    }
+
+    const compacted = await session.compact();
+    assert.equal(compacted.changed, true);
+    const masked = session.getMessages().find((message) => message.role === "tool_results")?.results[0];
+    assert.equal(masked?.toolCallId, "observe");
+    assert.equal(masked.outputRef, ref);
+    assert.match(formatToolOutputText(masked.output), new RegExp(`tool-output:${ref}`));
+    assert.doesNotMatch(formatToolOutputText(masked.output), /re-run/);
+    await manager.close();
+
+    const store = new SqliteSessionStore(dbPath);
+    manager = createManager(store);
+    const reopened = manager.getSession(session.id);
+    const reopenedOther = manager.getSession(other.id);
+    assert.ok(reopened && reopenedOther);
+    assert.deepEqual(reopened.getToolOutput(ref), { ref, output: original, truncated: false });
+    assert.equal(reopenedOther.getToolOutput(ref), null);
+    const address = `tool-output:${ref}`;
+    await fs.writeFile(path.join(workspace, "observed.txt"), "workspace changed");
+    assert.equal((await reopened.sendMessage(address)).status, "completed");
+    const retrieved = reopened.getMessages().findLast((message) => message.role === "tool_results")?.results[0];
+    assert.equal(retrieved?.output, original);
+    assert.equal((await reopenedOther.sendMessage(address)).status, "completed");
+    const denied = reopenedOther.getMessages().findLast((message) => message.role === "tool_results")?.results[0];
+    assert.equal(denied?.isError, true);
+    assert.match(formatToolOutputText(denied.output), /Captured output unavailable/);
+    assert.equal(await fs.readFile(path.join(workspace, "counter"), "utf8"), "x");
+
+    const legacy = createSession(manager);
+    const legacyState = store.getSession(legacy.id)?.state;
+    assert.ok(legacyState);
+    const legacyMessages: Message[] = [{
+      role: "tool_results",
+      results: [{
+        toolCallId: "legacy", name: "bash", isError: false,
+        output: "[cleared: bash — 1,000 chars; re-run tool if exact output is needed]",
+      }],
+    }];
+    store.commitCheckpoint(legacy.id, {
+      state: {
+        messages: legacyMessages,
+        contextTracker: { ...legacyState.contextTracker, lastPreCompactSnapshot: legacyMessages },
+      },
+    });
+    const reloadedLegacy = manager.getSession(legacy.id, { reload: true });
+    assert.ok(reloadedLegacy);
+    assert.match(JSON.stringify(reloadedLegacy.getMessages()), /original capture unavailable/);
+    assert.equal(reloadedLegacy.restoreLastCompaction().restored, true);
+    assert.doesNotMatch(JSON.stringify(reloadedLegacy.getMessages()), /re-run/);
+
+    const oversized = createSession(manager);
+    await oversized.sendMessage("capture oversized output");
+    const oversizedRef = oversized.getMessages().find((msg) => msg.role === "tool_results")?.results[0]?.outputRef;
+    assert.ok(oversizedRef);
+    const bounded = oversized.getToolOutput(oversizedRef);
+    assert.ok(bounded?.truncated);
+    assert.ok(Buffer.byteLength(JSON.stringify(bounded.output)) <= MAX_CAPTURED_TOOL_OUTPUT_BYTES);
+    await oversized.sendMessage(`tool-output:${oversizedRef}`);
+    const boundedRead = oversized.getMessages().findLast((msg) => msg.role === "tool_results")?.results[0]?.output;
+    assert.match(formatToolOutputText(boundedRead ?? ""), /captured output truncated/);
+
+    const raw = new DatabaseSync(dbPath);
+    try {
+      raw.exec(`
+        CREATE TRIGGER reject_tool_output BEFORE INSERT ON session_tool_outputs
+        BEGIN SELECT RAISE(ABORT, 'injected capture failure'); END;
+      `);
+      const failed = createSession(manager);
+      const outcome = await failed.sendMessage("observed.txt");
+      assert.equal(outcome.status, "failed");
+      assert.match(outcome.error, /injected capture failure/);
+      assert.equal(failed.getRecord().status, "idle");
+      assert.deepEqual(failed.getMessages(), []);
+      assert.equal(failed.getEvents().some((event) => event.type === "tool_end"), false);
+      assert.equal(raw.prepare("SELECT count(*) AS count FROM session_tool_outputs WHERE session_id = ?").get(failed.id)?.count, 0);
+    } finally {
+      raw.exec("DROP TRIGGER IF EXISTS reject_tool_output");
+      raw.close();
+    }
+
+    assert.equal(manager.deleteSession(reopened.id), true);
+    assert.equal(store.getToolOutput(reopened.id, ref), null);
+
+    const shuttingDown = createSession(manager);
+    let shutdownRef: string | undefined;
+    let closing: Promise<void> | undefined;
+    shuttingDown.subscribe((event) => {
+      if (event.type !== "tool_end" || !event.outputRef) return;
+      shutdownRef = event.outputRef;
+      closing = manager.close();
+    });
+    assert.equal((await shuttingDown.sendMessage("observed.txt")).status, "cancelled");
+    assert.ok(closing && shutdownRef);
+    await closing;
+    const inspection = new SqliteSessionStore(dbPath);
+    try {
+      assert.equal(inspection.getSession(shuttingDown.id)?.record.status, "idle");
+      assert.deepEqual(inspection.getSession(shuttingDown.id)?.state.messages, []);
+      assert.equal(inspection.getToolOutput(shuttingDown.id, shutdownRef)?.output, "workspace changed");
+    } finally {
+      inspection.close();
+    }
+  } finally {
+    await manager.close();
+    await fs.rm(workspace, { recursive: true, force: true });
+  }
+}
+
+function verifyToolOutputRetention(store: SessionStore) {
+  const sessionId = "output-retention";
+  const turnId = "retention-turn";
+  try {
+    store.createSession({
+      id: sessionId, cwd: process.cwd(), title: "Outputs", providerId: "test", model: "model",
+      promptCaching: true, contextWindowOverride: null,
+      state: { messages: [], contextTracker: new ContextTracker(1024).snapshotState() },
+    });
+    store.beginRun(sessionId, { turnId });
+    for (let i = 0; i <= MAX_CAPTURED_TOOL_OUTPUTS_PER_SESSION; i++) {
+      const ref = `ref-${i}`;
+      store.appendEvent(sessionId, {
+        type: "tool_end", turnId, id: `tool-${i}`, name: "read_file",
+        output: "preview", isError: false, outputRef: ref,
+      }, { ref, output: `original ${i}`, truncated: false });
+    }
+    assert.equal(store.getEvents(sessionId).length, MAX_CAPTURED_TOOL_OUTPUTS_PER_SESSION + 1);
+    assert.equal(store.getToolOutput(sessionId, "ref-0"), null);
+    assert.equal(store.getToolOutput(sessionId, "ref-1")?.output, "original 1");
+    store.commitCheckpoint(sessionId, { status: "idle" }, { type: "turn_completed", turnId });
+    store.deleteSession(sessionId);
+    assert.equal(store.getToolOutput(sessionId, "ref-1"), null);
+  } finally {
+    store.close();
+  }
 }
 
 const verificationOptions = { timeout: 30_000 };
 
+test("The daemon lease fences owners through aliases and recovers dead PIDs", verificationOptions, verifyDaemonOwnership);
+test("Local daemon orders SSE replay, fences competing turns, and drains on shutdown", verificationOptions, verifyLocalDaemon);
+test("Daemon shutdown stops gap replay before it can read closed SQLite", verificationOptions, verifyDaemonClosesWithGappedSse);
+test("Daemon CLI persists a cancelled streaming turn on SIGTERM", verificationOptions, (t) => verifyDaemonSigterm(t));
+test("Daemon CLI fences an unresponsive provider on SIGTERM", verificationOptions, (t) => verifyDaemonSigterm(t, "unresponsive"));
+test("Daemon CLI exits on a failed shutdown checkpoint and a new owner recovers", verificationOptions, (t) => verifyDaemonSigterm(t, "failing-checkpoint"));
+
+test("Architecture checks enforce headless core and session-relative tools", verificationOptions, verifyArchitectureGuardrails);
 test("CLI help documents the command and model catalog path", verificationOptions, verifyCliHelp);
+test("One-shot JSONL CLI preserves framing, exit codes, cancellation, and atomic rollback", verificationOptions, verifyJsonlExec);
 test("Agent loop recovers from tool errors across iterations", verificationOptions, verifyToolCallAndErrorRecovery);
 test("Agent loop stops at the iteration limit", verificationOptions, verifyMaxIterationsCap);
+test("Session outcomes distinguish budget caps, failure, timeout, and late cancellation", verificationOptions, verifyRunOutcomes);
+test("Steering delivers once between model calls and fences stale callers", verificationOptions, verifyActiveTurnSteering);
+test("Steering reports pending inputs at budget exhaustion and shutdown", verificationOptions, verifySteeringDisposition);
+test("Store recovery discards only undelivered steering from the interrupted turn", verificationOptions, verifySteeringRecovery);
+test("Workspace effects survive late cancellation, failed result writes, and reopening", verificationOptions, verifyWorkspaceEffects);
+test("Scoped file restore previews conflicts, keeps user edits, and reports partial failure", verificationOptions, verifyScopedFileRestoreExperiment);
+test("Project instructions retain nested precedence across compaction and reload", verificationOptions, verifyProjectInstructions);
+test("Durable follow-ups survive restart and claim FIFO entries exactly once", verificationOptions, verifyDurableFollowUps);
+for (const mode of ["completed", "cancelled", "failed"] as const) {
+  test(`Only the active owner can change follow-ups and it drains after a ${mode} turn`, verificationOptions,
+    () => verifyFollowUpOwnership(mode));
+}
+test("Shutdown fences late tools and retries a failed terminal write before closing SQLite", verificationOptions, verifyShutdownDeadlineFencesRun);
+test("Shutdown discards an explicit compaction whose provider misses the deadline", verificationOptions, verifyShutdownDuringExplicitCompaction);
+test("Reload and delete preserve a failed terminal checkpoint claim until shutdown", verificationOptions, verifyFailedTerminalClaimRetained);
+test("Explicit compaction can recover an abandoned claim", verificationOptions, verifyCompactionRecoversAbandonedClaim);
+test("Coding eval baseline grades three disposable workspaces and reports missing usage", verificationOptions, () => {
+  const runner = fileURLToPath(new URL("./eval/index.ts", import.meta.url));
+  const output = execFileSync(process.execPath, ["--import", "tsx", runner], {
+    encoding: "utf8",
+    timeout: 15_000,
+  });
+  const trials = output.trim().split("\n").map((line) => JSON.parse(line));
+  assert.deepEqual(trials.map((trial) => trial.fixture), [
+    "clamp-boundaries", "case-insensitive-users", "run-regression-test",
+  ]);
+  for (const trial of trials) {
+    assert.equal(trial.mode, "smoke");
+    assert.equal(trial.providerId, "omlx");
+    assert.ok(trial.model);
+    assert.equal(trial.status, "completed");
+    assert.equal(trial.passed, true);
+    assert.ok(trial.elapsedMs > 0);
+  }
+  assert.equal(trials[0].usage.promptTokens.tokens, null);
+  assert.equal(trials[1].usage.promptTokens.tokens, 200);
+  assert.equal(trials[1].usage.cacheReadTokens.tokens, null);
+  assert.equal(trials[2].verification, true);
+});
+test("Provider comparison grades the same fixtures through both OpenAI protocols", verificationOptions, () => {
+  const runner = fileURLToPath(new URL("./eval/index.ts", import.meta.url));
+  const output = execFileSync(process.execPath, ["--import", "tsx", runner, "--compare"], {
+    encoding: "utf8",
+    timeout: 15_000,
+  });
+  const trials = output.trim().split("\n").map((line) => JSON.parse(line));
+  assert.equal(trials.length, 6);
+  for (let i = 0; i < trials.length; i += 2) {
+    const [chat, responses] = trials.slice(i, i + 2);
+    assert.equal(chat.providerId, "openai");
+    assert.equal(responses.providerId, "openai-responses");
+    assert.equal(chat.fixture, responses.fixture);
+    assert.equal(chat.model, responses.model);
+    assert.equal(chat.passed, true);
+    assert.equal(responses.passed, true);
+    assert.deepEqual(chat.usage, responses.usage);
+  }
+  assert.equal(trials[2].usage.cacheReadTokens.tokens, 40);
+});
+test("Provider comparison retains failed CLI trials and continues through both protocols", verificationOptions, async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "my-pie-eval-failures-"));
+  try {
+    const preloader = path.join(dir, "inject-failures.mjs");
+    const runner = fileURLToPath(new URL("./eval/index.ts", import.meta.url));
+    const usageLine = JSON.stringify({
+      version: 1,
+      type: "event",
+      event: { type: "turn_end", usage: { ...ZERO_USAGE, promptTokens: 40, unreported: ["cacheReadTokens"] } },
+    });
+    await fs.writeFile(preloader, `
+      import childProcess from "node:child_process";
+      import { syncBuiltinESMExports } from "node:module";
+
+      const realSpawn = childProcess.spawnSync;
+      const usage = ${JSON.stringify(usageLine)};
+      childProcess.spawnSync = function (command, args, options) {
+        const { MY_PIE_EVAL_FIXTURE: fixture, PROVIDER: provider } = options?.env ?? {};
+        const result = { status: 0, signal: null, stdout: usage + "\\n", stderr: "" };
+        if (fixture === "clamp-boundaries") {
+          return provider === "openai"
+            ? { ...result, status: 1, stdout: "", stderr: "configuration unavailable" }
+            : { ...result, status: null, signal: "SIGKILL", error: Object.assign(new Error("spawn timed out"), { code: "ETIMEDOUT" }) };
+        }
+        if (fixture === "case-insensitive-users") {
+          result.stdout += provider === "openai"
+            ? "{invalid\\n" + usage + "\\n"
+            : '{"version":1,"type":"event","event":{"type":"turn_end"}}\\n';
+          return result;
+        }
+        return realSpawn(command, args, options);
+      };
+      syncBuiltinESMExports();
+    `);
+    const command = spawnSync(process.execPath, ["--import", "tsx", "--import", preloader, runner, "--compare"], {
+      encoding: "utf8",
+      timeout: 15_000,
+    });
+    assert.ifError(command.error);
+    assert.equal(command.status, 1, command.stderr);
+    const trials = command.stdout.trim().split("\n").map((line) => JSON.parse(line));
+    assert.equal(trials.length, 6);
+    assert.deepEqual(trials.map((trial) => trial.passed), [false, false, false, false, true, true]);
+    assert.deepEqual(trials.map((trial) => trial.providerId), [
+      "openai", "openai-responses", "openai", "openai-responses", "openai", "openai-responses",
+    ]);
+    assert.deepEqual(trials.map((trial) => trial.usage.promptTokens.tokens), [null, 40, 80, 40, 300, 300]);
+    assert.equal(trials[1].usage.cacheReadTokens.tokens, null);
+    assert.equal(trials[1].usage.cacheReadTokens.totalIterations, 1);
+    assert.equal(trials[3].usage.promptTokens.totalIterations, 2);
+    assert.equal(trials[3].usage.promptTokens.reportedIterations, 1);
+    assert.match(trials[0].trialError.message, /configuration unavailable/);
+    assert.match(trials[1].trialError.message, /timed out/);
+    assert.match(trials[2].trialError.message, /Malformed JSONL/);
+    assert.match(trials[3].trialError.message, /no version 1 terminal result/);
+    for (const trial of trials.slice(0, 4)) {
+      assert.ok(trial.fixture);
+      assert.equal(trial.model, "eval-fixture");
+      assert.equal(trial.status, "failed");
+      assert.ok(Number.isFinite(trial.elapsedMs) && trial.elapsedMs >= 0);
+    }
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
 test("Agent loop preserves history across provider switches", verificationOptions, verifyMidConversationProviderSwitch);
 test("Anthropic requests set three prompt cache breakpoints", verificationOptions, verifyAnthropicPromptCaching);
 test("OpenAI-compatible requests set provider-specific cache options", verificationOptions, verifyOpenAICompatibleAndOpenRouterCaching);
 test("Anthropic streams text, tool arguments, and cache usage", verificationOptions, verifyAnthropicStream);
 test("OpenAI-compatible streams reassemble tool calls and report final usage", verificationOptions, verifyOpenAICompatibleStream);
+test("OpenAI Responses scopes opaque continuation to matching checkpoints and tool history", verificationOptions, verifyOpenAIResponsesContinuation);
+test("Provider SDK timeouts stay identifiable after streaming starts", verificationOptions, verifyProviderSdkTimeouts);
 test("Anthropic rejects cancellation after streaming begins", verificationOptions, (t) =>
   verifyProviderStreamAbort(
     t,
@@ -5064,20 +7908,45 @@ test("Anthropic rejects cancellation after streaming begins", verificationOption
 test("OpenAI-compatible rejects cancellation after streaming begins", verificationOptions, (t) =>
   verifyProviderStreamAbort(t, createOpenAIFixtureProvider, openAIFrame(openAITextChunk)),
 );
+test("OpenAI Responses aborts an active response stream", verificationOptions, (t) =>
+  verifyProviderStreamAbort(t,
+    () => createOpenAIResponsesProvider({ apiKey: fixtureKey, baseURL: "https://responses.fixture.invalid/v1" }),
+    responsesFrame({ type: "response.output_text.delta", delta: "Reading " }),
+  ),
+);
 test("Deferred tools preserve the prompt cache prefix", verificationOptions, verifyHybridDeferredToolsPreserveCache);
+test("Tool policy authorizes resolved capabilities and blocks cancelled dispatch", verificationOptions, verifyResolvedToolPolicy);
 test("Core tools read, write, edit, and search workspace files", verificationOptions, verifyCoreFileTools);
 test("Chalk renderer formats and flushes streamed output", verificationOptions, verifyChalkRenderer);
 test("Terminal streams Markdown and preserves raw piped output", verificationOptions, verifyTerminalMarkdown);
 test("Agent loop rolls back an aborted multi-iteration turn", verificationOptions, verifyAbortAndAtomicRollback);
 test("Context tracking, compaction, and restore preserve conversation state", verificationOptions, verifyContextTrackingAndCompaction);
+test("Tool output references survive compaction, restart, and shutdown without rerunning Bash", verificationOptions, verifyToolOutputReferences);
+test("Tool output retention is bounded in the SQLite and in-memory stores", verificationOptions, () => {
+  verifyToolOutputRetention(new SqliteSessionStore(":memory:"));
+  verifyToolOutputRetention(new InMemorySessionStore());
+});
 test("Tools use the session working directory and propagate aborts", verificationOptions, verifyToolContextAndSignalAbort);
 test("SQLite preserves sessions and event replay across restarts", verificationOptions, verifyHybridSqliteStoreAndRestartSurvival);
+test("SQLite satisfies the session store contract across connections", verificationOptions, () =>
+  verifySessionStoreContract((dbPath, options) => ({
+    store: new SqliteSessionStore(dbPath, options),
+    peer: new SqliteSessionStore(dbPath, options),
+  })),
+);
+test("In-memory storage satisfies the session store contract across callers", verificationOptions, () =>
+  verifySessionStoreContract((_dbPath, options) => {
+    const store = new InMemorySessionStore(options);
+    return { store, peer: store };
+  }),
+);
 test("SQLite rolls back the event when a checkpoint write fails", verificationOptions, verifySqliteCheckpointRollback);
 test("Parallel sessions isolate turns and recover interrupted runs", verificationOptions, verifyParallelSessionsAndCrashRecovery);
 test("Session ownership protects concurrent turns, rollback, and shutdown", verificationOptions, verifySessionHardeningRegressions);
 test("Core tools enforce symlink containment and handle file boundaries", verificationOptions, verifyFiveToolCoreSurfaceAndSymlinkContainment);
 test("Image tool results survive provider translation, compaction, and persistence", verificationOptions, verifyMultimodalReadFileProvidersCompactionAndPersistence);
 test("Bash handles process-group cancellation, timeouts, and output spill", verificationOptions, verifyBashToolLifecycleAndAdversarialCases);
+test("Bash filters environment and fails closed with required Seatbelt isolation", verificationOptions, verifyBashSandbox);
 test("Model catalog validates configuration and provider availability", verificationOptions, verifyModelCatalogAndSeedConfig);
 test("Catalog enforcement and store concurrency guards handle stale sessions", verificationOptions, verifyCatalogEnforcementAndConcurrencyGuards);
 test("Interactive picker handles key input, signals, and terminal restoration", verificationOptions, verifyInteractivePickerAndRenderer);
