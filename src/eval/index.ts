@@ -96,6 +96,24 @@ type TrialRecord = z.infer<typeof recordSchema>;
 type TrialEvent = Extract<TrialRecord, { type: "event" }>["event"];
 type TrialResultRecord = Extract<TrialRecord, { type: "result" }>;
 
+function ranVerification(events: TrialEvent[], command: string): boolean {
+  // The loop executes tools serially. Providers can reuse an ID for a later call.
+  let start: TrialEvent | undefined;
+  for (const event of events) {
+    if (event.type === "tool_start") {
+      start = event;
+    } else if (event.type === "tool_end") {
+      const input = start?.input;
+      if (start?.name === "bash" && event.name === start.name && start.id && event.id === start.id &&
+          event.isError === false && input && typeof input === "object" && "command" in input && input.command === command) {
+        return true;
+      }
+      start = undefined;
+    }
+  }
+  return false;
+}
+
 function readOutput(stdout: string) {
   const events: TrialEvent[] = [];
   let result: TrialResultRecord | undefined;
@@ -241,14 +259,7 @@ function runTrial(fixture: (typeof fixtures)[number], providerId: EvalProvider, 
         ], ["node", "/grade.mjs", "/workspace"], gradeTimeoutMs)
       : command(process.execPath, [grader, workspace], gradeTimeoutMs);
     const expectedCommand = fixture.verificationCommand;
-    const passedVerification = !expectedCommand || events.some((event) => {
-      const { input } = event;
-      if (event.type !== "tool_start" || event.name !== "bash" || !event.id ||
-          !input || typeof input !== "object" || !("command" in input)) return false;
-      return input.command === expectedCommand && events.some((result) =>
-        result.type === "tool_end" && result.id === event.id && result.isError === false,
-      );
-    });
+    const passedVerification = !expectedCommand || ranVerification(events, expectedCommand);
     const gradeError = processError(graderResult, "Grader", gradeTimeoutMs);
     const graderError = gradeError ?? (graderResult.status === 0
       ? null

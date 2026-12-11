@@ -7826,7 +7826,7 @@ test("Provider comparison grades the same fixtures through both OpenAI protocols
   }
   assert.equal(trials[2].usage.cacheReadTokens.tokens, 40);
 });
-test("Provider comparison retains failed CLI trials and continues through both protocols", verificationOptions, async () => {
+test("Provider comparison retains failed trials and rejects unrelated results with reused tool IDs", verificationOptions, async () => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "my-pie-eval-failures-"));
   try {
     const preloader = path.join(dir, "inject-failures.mjs");
@@ -7856,7 +7856,26 @@ test("Provider comparison retains failed CLI trials and continues through both p
             : '{"version":1,"type":"event","event":{"type":"turn_end"}}\\n';
           return result;
         }
-        return realSpawn(command, args, options);
+        const run = realSpawn(command, args, options);
+        if (fixture === "run-regression-test" && provider === "openai" && run.status === 0) {
+          // Keep the repaired files and completed turn. In the transcript, an
+          // unrelated successful Bash invocation shares the failed test's ID.
+          run.stdout = run.stdout.trim().split("\\n").map((line) => {
+            const record = JSON.parse(line);
+            const event = record.event;
+            if (event?.type === "tool_start" || event?.type === "tool_end") {
+              event.id = "call_0";
+              if (event.name === "write_file") {
+                event.name = "bash";
+                if (event.type === "tool_start") event.input = { command: "true" };
+              } else if (event.type === "tool_end" && event.name === "bash") {
+                event.isError = true;
+              }
+            }
+            return JSON.stringify(record);
+          }).join("\\n") + "\\n";
+        }
+        return run;
       };
       syncBuiltinESMExports();
     `);
@@ -7868,7 +7887,11 @@ test("Provider comparison retains failed CLI trials and continues through both p
     assert.equal(command.status, 1, command.stderr);
     const trials = command.stdout.trim().split("\n").map((line) => JSON.parse(line));
     assert.equal(trials.length, 6);
-    assert.deepEqual(trials.map((trial) => trial.passed), [false, false, false, false, true, true]);
+    assert.deepEqual(trials.map((trial) => trial.passed), [false, false, false, false, false, true]);
+    assert.equal(trials[4].status, "completed");
+    assert.equal(trials[4].graderError, null);
+    assert.equal(trials[4].verification, false);
+    assert.equal(trials[5].verification, true);
     assert.deepEqual(trials.map((trial) => trial.providerId), [
       "openai", "openai-responses", "openai", "openai-responses", "openai", "openai-responses",
     ]);
