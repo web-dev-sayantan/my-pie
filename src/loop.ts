@@ -2,6 +2,8 @@ import {
   DEFAULT_COMPACT_THRESHOLD,
   compactMessages,
 } from "./context.js";
+import { defaultToolPolicy, dispatchToolCall } from "./tool-policy.js";
+import { captureToolOutput, formatToolReplayPreview } from "./tool-output.js";
 import {
   extractToolAttachments,
   formatToolOutputText,
@@ -10,15 +12,12 @@ import {
   type Message,
   type StopReason,
   type TokenUsage,
-  type ToolCall,
   type ToolContext,
-  type ToolDefinition,
-  type ToolOutput,
   type ToolResult,
 } from "./types.js";
 
 const DEFAULT_MAX_TOKENS = 4096;
-const DEFAULT_MAX_ITERATIONS = 25;
+const DEFAULT_MAX_ITERATIONS = 50;
 
 function createTurnSignal(
   parentSignal?: AbortSignal,
@@ -45,44 +44,6 @@ function createTurnSignal(
   };
 }
 
-async function executeToolCall(
-  call: ToolCall,
-  toolMap: Map<string, ToolDefinition<any>>,
-  toolContext: ToolContext,
-): Promise<{ output: ToolOutput; isError: boolean }> {
-  const tool = toolMap.get(call.name);
-  if (!tool) {
-    return {
-      output: `Error: Unknown tool "${call.name}".`,
-      isError: true,
-    };
-  }
-
-  const parsed = tool.inputSchema.safeParse(call.input);
-  if (!parsed.success) {
-    return {
-      output: `Error: Invalid arguments for "${call.name}": ${parsed.error.message}`,
-      isError: true,
-    };
-  }
-
-  try {
-    toolContext.signal?.throwIfAborted();
-    const output = await tool.execute(parsed.data, toolContext);
-    toolContext.signal?.throwIfAborted();
-    return { output, isError: false };
-  } catch (err) {
-    if (toolContext.signal?.aborted) {
-      throw err;
-    }
-    const message = err instanceof Error ? err.message : String(err);
-    return {
-      output: `Error executing "${call.name}": ${message}`,
-      isError: true,
-    };
-  }
-}
-
 /**
  * The core, provider-agnostic agent loop.
  *
@@ -103,6 +64,10 @@ export async function* runAgentLoop(
     system,
     messages,
     tools,
+    toolPolicy: configuredToolPolicy = defaultToolPolicy,
+    recordWorkspaceEffect,
+    steering,
+    getToolOutput,
     maxTokens = DEFAULT_MAX_TOKENS,
     maxIterations = DEFAULT_MAX_ITERATIONS,
     promptCaching = true,
@@ -114,12 +79,17 @@ export async function* runAgentLoop(
     sessionId,
   } = options;
 
+  const toolPolicy = { ...configuredToolPolicy };
   const toolMap = new Map(tools.map((tool) => [tool.name, tool]));
-  const toolContext: ToolContext = {
+  const toolContext: ToolContext = Object.freeze({
     cwd,
+    toolMode: toolPolicy.mode,
+    ...(toolPolicy.shellSandbox ? { shellSandbox: toolPolicy.shellSandbox } : {}),
     ...(signal ? { signal } : {}),
     ...(sessionId ? { sessionId } : {}),
-  };
+    ...(getToolOutput ? { getToolOutput } : {}),
+  });
+  let invocationNumber = 0;
 
   for (let iteration = 1; iteration <= maxIterations; iteration++) {
     signal?.throwIfAborted();
@@ -147,6 +117,7 @@ export async function* runAgentLoop(
           minCharsToClear: autoCompact.minCharsToClear,
           signal,
         });
+        signal?.throwIfAborted();
         if (compacted.changed) {
           contextTracker.recordCompaction(messages, compacted);
           messages.splice(0, messages.length, ...compacted.messages);
@@ -180,6 +151,8 @@ export async function* runAgentLoop(
     // 1. Stream one turn through the active provider adapter.
     try {
       turnSignal?.throwIfAborted();
+      if (iteration > 1) steering?.deliverPending(iteration);
+      turnSignal?.throwIfAborted();
       for await (const event of provider.streamTurn({
         model,
         system,
@@ -198,6 +171,12 @@ export async function* runAgentLoop(
           usage = event.usage;
         }
       }
+      turnSignal?.throwIfAborted();
+    } catch (error) {
+      // SDKs can reject an aborted request with their own error. Preserve the
+      // timeout or cancellation reason from the signal that stopped the call.
+      turnSignal?.throwIfAborted();
+      throw error;
     } finally {
       cleanupTurnTimer();
     }
@@ -208,8 +187,20 @@ export async function* runAgentLoop(
       );
     }
 
+    // A token cap can cut a tool-call argument stream in half. Keep the text
+    // for continuation without advertising calls that never got results.
+    if (stopReason === "max_tokens") {
+      assistantMessage = { role: "assistant", text: assistantMessage.text, toolCalls: [] };
+    }
+    if (stopReason === "other" ||
+        (stopReason === "tool_use") !== (assistantMessage.toolCalls.length > 0)) {
+      throw new Error(`Provider "${provider.id}" returned an unusable response (${stopReason}).`);
+    }
+
     // 2. Append the assistant turn (append-only preserves prompt-cache prefix).
-    messages.push(assistantMessage);
+    if (stopReason !== "max_tokens" || assistantMessage.text.trim()) {
+      messages.push(assistantMessage);
+    }
 
     contextTracker?.recordTurnUsage(usage, messages.length);
     const context = contextTracker?.snapshot({ system, tools, messages });
@@ -221,8 +212,11 @@ export async function* runAgentLoop(
       ...(context ? { context } : {}),
     };
 
-    // 3. Stop when the model has no tool calls to run.
-    if (stopReason !== "tool_use" || assistantMessage.toolCalls.length === 0) {
+    // 3. A pending correction can continue a normally completed response.
+    if (stopReason === "end_turn" && steering?.continueAfterResponse()) {
+      continue;
+    }
+    if (stopReason !== "tool_use") {
       return;
     }
 
@@ -238,31 +232,39 @@ export async function* runAgentLoop(
         input: call.input,
       };
 
-      const { output, isError } = await executeToolCall(
-        call,
-        toolMap,
-        toolContext,
-      );
+      signal?.throwIfAborted();
+      const tool = toolMap.get(call.name);
+      const observer = recordWorkspaceEffect
+        ? { invocationId: String(++invocationNumber), record: recordWorkspaceEffect }
+        : undefined;
+      const result = tool
+        ? await dispatchToolCall(tool, call.input, toolContext, toolPolicy, observer)
+        : { output: `Error: Unknown tool "${call.name}".`, isError: true };
+      const { output, isError, denial } = result;
 
       const attachments = extractToolAttachments(output);
+      const capture = getToolOutput ? captureToolOutput(output) : undefined;
       yield {
         type: "tool_end",
         id: call.id,
         name: call.name,
-        output: formatToolOutputText(output),
+        output: capture ? formatToolReplayPreview(output) : formatToolOutputText(output),
         isError,
+        ...(capture ? { capture } : {}),
+        ...(denial ? { denial } : {}),
         ...(attachments.length > 0 ? { attachments } : {}),
       };
 
       results.push({
         toolCallId: call.id,
         name: call.name,
-        output,
-        isError,
+        ...result,
+        ...(capture ? { outputRef: capture.ref } : {}),
       });
     }
 
     // 5. Append tool results and continue the loop.
+    signal?.throwIfAborted();
     messages.push({
       role: "tool_results",
       results,

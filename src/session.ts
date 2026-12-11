@@ -3,6 +3,7 @@ import path from "node:path";
 import {
   ContextTracker,
   DEFAULT_COMPACT_THRESHOLD,
+  cloneCompactedHistory,
   compactMessages,
   resolveContextWindow,
   type CompactionResult,
@@ -16,32 +17,96 @@ import {
   type ModelCatalog,
 } from "./model-catalog.js";
 import { createProviderById } from "./providers/registry.js";
+import { SessionRunConflictError } from "./store.js";
 import type {
+  CheckpointSessionEventPayload,
   MidTurnSessionEventPayload,
   PersistedSession,
+  SessionCheckpointPatch,
   SessionEvent,
   SessionRecord,
   SessionStateSnapshot,
   SessionStatus,
   SessionStore,
+  SteeringDisposition,
   StoredSessionEvent,
 } from "./store.js";
 import { createDefaultToolRegistry } from "./tool-registry.js";
-import type { LLMProvider, Message, ToolDefinition } from "./types.js";
+import type { CapturedToolOutput } from "./tool-output.js";
+import { loadProjectInstructions } from "./project-instructions.js";
+import { acquireWorkspaceLease } from "./workspace-lease.js";
+import type { FollowUpEntry } from "./follow-ups.js";
+import type { LLMProvider, Message, RunBudgetCause, ToolDefinition, ToolPolicy } from "./types.js";
+import {
+  summarizeWorkspaceEffects,
+  type WorkspaceEffect,
+  type WorkspaceEffectEvent,
+} from "./workspace-effects.js";
 
 export const DEFAULT_BASE_SYSTEM_PROMPT = [
   "You are a concise, helpful coding assistant running inside a minimal first-principles agent harness.",
   "Use your 5 core tools (read_file, write_file, edit_file, grep, bash) rather than guessing.",
-  "read_file supports both text files (with optional offset/limit line ranges) and images (PNG, JPEG, GIF, WebP); use bash for directory listings, git, tests, builds, and CLI utilities.",
+  "read_file supports both text files (with optional offset/limit line ranges) and images (PNG, JPEG, GIF, WebP); use bash for directory listings, git, tests, builds, CLI utilities & anything else.",
 ].join(" ");
 
 export const DEFAULT_SESSION_TITLE = "New session";
 
 export type SessionEventListener = (event: SessionEvent) => void;
 
-export type TurnOutcome =
-  | { ok: true; turnId: string }
+export interface SteeringInput {
+  expectedTurnId: string;
+  requestId: string;
+  content: string;
+}
+
+export class TurnSteeringConflictError extends Error {}
+
+interface ActiveTurnSteering {
+  turnId: string;
+  accepting: boolean;
+  requests: Map<string, { content: string; delivered: boolean }>;
+}
+
+interface SessionRun {
+  turnId: string | null;
+  controller: AbortController;
+  settled: Promise<void>;
+  settle: () => void;
+  interrupt: () => void;
+}
+
+function createSessionRun(turnId: string | null, interrupt: () => void): SessionRun {
+  let settle!: () => void;
+  const settled = new Promise<void>((resolve) => { settle = resolve; });
+  return { turnId, controller: new AbortController(), settled, settle, interrupt };
+}
+
+function pendingSteeringRequests(steering: ActiveTurnSteering) {
+  return [...steering.requests].filter(([, request]) => !request.delivered);
+}
+
+function discardSteering(
+  steering: ActiveTurnSteering,
+  reason: SteeringDisposition["reason"],
+): { discardedSteering?: SteeringDisposition } {
+  const requestIds = pendingSteeringRequests(steering).map(([requestId]) => requestId);
+  return requestIds.length > 0 ? { discardedSteering: { requestIds, reason } } : {};
+}
+
+export type TurnOutcome = TurnDisposition & { workspaceEffects?: WorkspaceEffect[] };
+
+type TurnDisposition =
+  | { status: "completed"; ok: true; turnId: string }
   | {
+      status: "incomplete";
+      ok: false;
+      turnId: string;
+      cause: RunBudgetCause;
+      aborted: false;
+      timedOut: false;
+    }
+  | {
+      status: "cancelled" | "failed";
       ok: false;
       turnId: string;
       error: string;
@@ -58,6 +123,7 @@ export interface AgentSessionRuntimeConfig {
   store: SessionStore;
   provider: LLMProvider;
   toolset: ToolsetBundle;
+  toolPolicy?: ToolPolicy;
   baseSystemPrompt: string;
   turnTimeoutMs?: number;
   compactThreshold?: number;
@@ -136,6 +202,8 @@ export class AgentSession {
 
   private readonly store: SessionStore;
   private readonly tools: ToolDefinition<any>[];
+  private readonly toolPolicy?: ToolPolicy;
+  private readonly projectInstructions: ReturnType<typeof loadProjectInstructions>;
   private readonly systemPrompt: string;
   private readonly turnTimeoutMs?: number;
   private readonly compactThreshold: number;
@@ -158,10 +226,11 @@ export class AgentSession {
 
   private readonly messages: Message[];
   private readonly contextTracker: ContextTracker;
-  private activeTurnController: AbortController | null = null;
-  private activeRunToken: symbol | null = null;
-  private activeRunPromise: Promise<void> | null = null;
-  private activeRunResolve: (() => void) | null = null;
+  private activeRun: SessionRun | null = null;
+  // A failed rollback can settle the local task while SQLite still owns its claim.
+  private ownedRun: SessionRun | null = null;
+  private activeSteering: ActiveTurnSteering | null = null;
+  private followUpDrain: Promise<void> | null = null;
   private closing = false;
 
   constructor(
@@ -181,14 +250,16 @@ export class AgentSession {
     this.lastSeq = persisted.record.lastSeq;
     this.updatedAt = persisted.record.updatedAt;
     this.tools = config.toolset.tools;
-    this.systemPrompt = config.toolset.deferredHint
-      ? `${config.baseSystemPrompt}\n\n${config.toolset.deferredHint}`
-      : config.baseSystemPrompt;
+    this.toolPolicy = config.toolPolicy ? { ...config.toolPolicy } : undefined;
+    this.projectInstructions = loadProjectInstructions(this.cwd);
+    this.systemPrompt = [config.baseSystemPrompt, config.toolset.deferredHint, this.projectInstructions.prompt]
+      .filter(Boolean)
+      .join("\n\n");
     this.turnTimeoutMs = config.turnTimeoutMs;
     this.compactThreshold = config.compactThreshold ?? DEFAULT_COMPACT_THRESHOLD;
     this.modelCatalog = config.modelCatalog;
 
-    this.messages = structuredClone(persisted.state.messages);
+    this.messages = cloneCompactedHistory(persisted.state.messages);
     const limit = resolveContextWindow(
       this.provider.id,
       this.model,
@@ -221,7 +292,48 @@ export class AgentSession {
    * `status` was `"running"` in another process).
    */
   get hasActiveRun(): boolean {
-    return this.activeRunToken !== null;
+    return this.activeRun !== null;
+  }
+
+  /** Includes claims whose worker settled before its terminal checkpoint could be written. */
+  get hasOwnedRun(): boolean {
+    return this.ownedRun !== null;
+  }
+
+  get activeTurnId(): string | null {
+    return this.activeSteering?.turnId ?? null;
+  }
+
+  steer({ expectedTurnId, requestId, content }: SteeringInput) {
+    this.assertNotClosing();
+    const steering = this.activeSteering;
+    const signal = this.activeRun?.controller.signal;
+    if (!steering?.accepting || steering.turnId !== expectedTurnId || !signal || signal.aborted) {
+      throw new TurnSteeringConflictError(`Turn "${expectedTurnId}" is not accepting steering.`);
+    }
+    if (!requestId.trim() || requestId.length > 128) {
+      throw new Error("Steering request ID must contain between 1 and 128 characters.");
+    }
+    const text = content.trim();
+    if (!text) throw new Error("Steering content cannot be empty.");
+    const existing = steering.requests.get(requestId);
+    if (existing) {
+      if (existing.content !== text) {
+        throw new TurnSteeringConflictError(`Steering request "${requestId}" was already used for different content.`);
+      }
+      return { turnId: steering.turnId, requestId, duplicate: true };
+    }
+
+    signal.throwIfAborted();
+    const stored = this.store.appendEvent(this.id, {
+      type: "steering_accepted",
+      turnId: steering.turnId,
+      requestId,
+      content: text,
+    });
+    steering.requests.set(requestId, { content: text, delivered: false });
+    this.publishStoredEvent(stored);
+    return { turnId: steering.turnId, requestId, duplicate: false };
   }
 
   /**
@@ -265,6 +377,13 @@ export class AgentSession {
     return structuredClone(this.messages);
   }
 
+  getProjectInstructions() {
+    return {
+      root: this.projectInstructions.root,
+      sources: structuredClone(this.projectInstructions.sources),
+    };
+  }
+
   getContextBreakdown(): ContextBreakdown {
     return this.contextTracker.breakdown({
       system: this.systemPrompt,
@@ -276,6 +395,91 @@ export class AgentSession {
   getEvents(options?: { afterSeq?: number; limit?: number }): StoredSessionEvent[] {
     this.assertNotClosing();
     return this.store.getEvents(this.id, options);
+  }
+
+  getToolOutput(ref: string): CapturedToolOutput | null {
+    this.assertNotClosing();
+    return this.store.getToolOutput(this.id, ref);
+  }
+
+  getWorkspaceEffects(turnId: string): WorkspaceEffect[] {
+    const effectEvents = this.getEvents().filter((event) =>
+      event.type === "tool_effect_intent" || event.type === "tool_effect_result",
+    );
+    return summarizeWorkspaceEffects(effectEvents, turnId);
+  }
+
+  getFollowUps(): FollowUpEntry[] {
+    this.assertNotClosing();
+    return this.store.getFollowUps(this.id);
+  }
+
+  enqueueFollowUp({ requestId, content }: { requestId: string; content: string }): FollowUpEntry {
+    this.assertNotClosing();
+    const id = requestId.trim();
+    const prompt = content.trim();
+    if (!id || !prompt) throw new Error("A follow-up requires a request ID and content.");
+    const existing = this.getFollowUps().find((entry) => entry.requestId === id);
+    if (existing) {
+      if (existing.content !== prompt) throw new Error(`Follow-up "${id}" already has different content.`);
+      return existing;
+    }
+    const { record, event } = this.store.commitCheckpoint(
+      this.id,
+      {},
+      { type: "follow_up_queued", requestId: id, content: prompt },
+      this.followUpWriteOptions(),
+    );
+    this.syncRecordMeta(record);
+    if (event) this.emitEvent(event);
+    this.kickFollowUpDrain();
+    return { requestId: id, content: prompt, status: "queued" };
+  }
+
+  removeFollowUp(requestId: string): void {
+    this.assertNotClosing();
+    const { record, event } = this.store.commitCheckpoint(
+      this.id,
+      {},
+      { type: "follow_up_removed", requestId: requestId.trim() },
+      this.followUpWriteOptions(),
+    );
+    this.syncRecordMeta(record);
+    if (event) this.emitEvent(event);
+  }
+
+  resumeFollowUps(): Promise<void> {
+    this.assertNotClosing();
+    return this.startFollowUpDrain() ?? Promise.resolve();
+  }
+
+  private followUpWriteOptions() {
+    return {
+      expectedLastSeq: this.lastSeq,
+      ...(this.activeRun ? { expectedRun: { turnId: this.activeRun.turnId } } : { requireIdle: true }),
+    };
+  }
+
+  private kickFollowUpDrain(): void {
+    // A failed claim leaves the queue intact. Explicit resume can retry it.
+    void this.startFollowUpDrain()?.catch(() => {});
+  }
+
+  private startFollowUpDrain(): Promise<void> | null {
+    if (this.followUpDrain || this.isRunning || this.closing) return this.followUpDrain;
+    this.followUpDrain = (async () => {
+      await Promise.resolve();
+      try {
+        while (!this.closing && !this.isRunning) {
+          const next = this.getFollowUps().find(({ status }) => status === "queued");
+          if (!next) return;
+          await this.runTurn(next.content, next.requestId);
+        }
+      } finally {
+        this.followUpDrain = null;
+      }
+    })();
+    return this.followUpDrain;
   }
 
   /**
@@ -317,15 +521,15 @@ export class AgentSession {
 
   /** Abort the currently running turn or compaction, if any. */
   cancel(): boolean {
-    if (!this.activeTurnController) return false;
-    this.activeTurnController.abort(new Error("Cancelled by user"));
+    if (!this.activeRun) return false;
+    this.activeRun.controller.abort(new Error("Cancelled by user"));
     return true;
   }
 
   /** Wait for any active turn or compaction to finish committing or rolling back. */
   async waitForIdle(): Promise<void> {
-    while (this.activeRunPromise) {
-      await this.activeRunPromise.catch(() => undefined);
+    while (this.activeRun) {
+      await this.activeRun.settled;
     }
   }
 
@@ -333,6 +537,13 @@ export class AgentSession {
   beginClose(): void {
     this.closing = true;
     this.cancel();
+  }
+
+  /** Fence a cancelled run whose task or rollback has failed to settle cleanly. */
+  interruptClosingRun(): boolean {
+    if (!this.closing || !this.ownedRun) return false;
+    this.ownedRun.interrupt();
+    return true;
   }
 
   async listModels(options?: { signal?: AbortSignal }): Promise<string[] | null> {
@@ -578,30 +789,45 @@ export class AgentSession {
     }
   }
 
-  async compact(options: {
+  compact(options: {
     forceSummarize?: boolean;
     focus?: string;
     keepRecentToolMessages?: number;
   } = {}): Promise<CompactionResult> {
+    return new Promise((resolve, reject) => {
+      void this.runCompaction(options, reject).then(resolve, reject);
+    });
+  }
+
+  private async runCompaction(
+    options: { forceSummarize?: boolean; focus?: string; keepRecentToolMessages?: number },
+    interrupt: (error: Error) => void,
+  ): Promise<CompactionResult> {
     this.assertNotClosing();
-    this.assertIdle();
+    if (this.hasOwnedRun) this.assertIdle();
     if (this.modelCatalog) {
       assertAllowedSelection(this.modelCatalog, this.provider.id, this.model);
     }
 
-    const runToken = Symbol("compact");
-    const controller = new AbortController();
     const preMessages = structuredClone(this.messages);
     const preTrackerState = this.contextTracker.snapshotState();
-    let runClaimed = false;
+    const rollback = () => {
+      this.messages.splice(0, this.messages.length, ...preMessages);
+      this.contextTracker.restoreState(preTrackerState);
+    };
+    const run = createSessionRun(null, () => {
+      this.finishRun(run, { status: "idle" });
+      rollback();
+      interrupt(new DOMException("Compaction cancelled during session shutdown.", "AbortError"));
+    });
+    const signal = run.controller.signal;
 
     try {
       const { record: startRecord } = this.store.beginRun(this.id, {
         turnId: null,
         expectedLastSeq: this.lastSeq,
       });
-      runClaimed = true;
-      this.activateRun(runToken, controller);
+      this.activateRun(run);
       this.syncRecordMeta(startRecord);
 
       const result = await compactMessages({
@@ -614,64 +840,39 @@ export class AgentSession {
         keepRecentToolMessages: options.keepRecentToolMessages ?? 0,
         forceSummarize: options.forceSummarize,
         focus: options.focus,
-        signal: controller.signal,
+        signal,
       });
 
-      if (controller.signal.aborted) {
-        throw (
-          controller.signal.reason ??
-          new DOMException("Compaction cancelled by user", "AbortError")
-        );
-      }
+      signal.throwIfAborted();
 
       if (result.changed) {
         this.contextTracker.recordCompaction(this.messages, result);
         this.messages.splice(0, this.messages.length, ...result.messages);
-        const { record: doneRecord, event: compactionEvent } =
-          this.store.commitCheckpoint(
-            this.id,
-            {
-              status: "idle",
-              state: this.snapshotState(),
-            },
-            {
-              type: "compaction",
-              stage: result.stage,
-              beforeTokens: result.beforeTokens,
-              afterTokens: result.afterTokens,
-              clearedToolResults: result.clearedToolResults,
-              summarizedMessages: result.summarizedMessages,
-            },
-          );
-        this.status = "idle";
-        this.syncRecordMeta(doneRecord);
-        this.clearActiveRun(runToken, controller);
+        const compactionEvent = this.finishRun(run, {
+          status: "idle",
+          state: this.snapshotState(),
+        }, {
+          type: "compaction",
+          stage: result.stage,
+          beforeTokens: result.beforeTokens,
+          afterTokens: result.afterTokens,
+          clearedToolResults: result.clearedToolResults,
+          summarizedMessages: result.summarizedMessages,
+        });
         if (compactionEvent) this.emitEvent(compactionEvent);
       } else {
-        const { record: doneRecord } = this.store.commitCheckpoint(this.id, {
-          status: "idle",
-        });
-        this.status = "idle";
-        this.syncRecordMeta(doneRecord);
-        this.clearActiveRun(runToken, controller);
+        this.finishRun(run, { status: "idle" });
       }
 
       return result;
     } catch (err) {
-      this.messages.splice(0, this.messages.length, ...preMessages);
-      this.contextTracker.restoreState(preTrackerState);
-      if (runClaimed) {
-        const { record: rollbackRecord } = this.store.commitCheckpoint(
-          this.id,
-          { status: "idle" },
-        );
-        this.status = "idle";
-        this.syncRecordMeta(rollbackRecord);
-        this.clearActiveRun(runToken, controller);
+      if (this.ownedRun === run) {
+        rollback();
+        this.finishRun(run, { status: "idle" });
       }
       throw err;
     } finally {
-      this.clearActiveRun(runToken, controller);
+      this.clearActiveRun(run);
     }
   }
 
@@ -685,8 +886,24 @@ export class AgentSession {
    *   `seq`; `text_delta` streams ephemerally (`seq: null`) to live subscribers.
    */
   async sendMessage(content: string): Promise<TurnOutcome> {
+    return this.runTurn(content);
+  }
+
+  private runTurn(content: string, followUpId?: string): Promise<TurnOutcome> {
+    return new Promise((resolve, reject) => {
+      void this.executeTurn(content, followUpId, resolve).then(resolve, reject);
+    });
+  }
+
+  private async executeTurn(
+    content: string,
+    followUpId: string | undefined,
+    interrupt: (outcome: TurnOutcome) => void,
+  ): Promise<TurnOutcome> {
     this.assertNotClosing();
-    this.assertIdle();
+    // Foreign ownership may have expired since this snapshot was loaded.
+    // Let beginRun check it and recover the old claim in the same transaction.
+    if (this.hasOwnedRun) this.assertIdle();
     const userText = content.trim();
     if (!userText) {
       throw new Error("Message content cannot be empty.");
@@ -695,17 +912,51 @@ export class AgentSession {
       assertAllowedSelection(this.modelCatalog, this.provider.id, this.model);
     }
 
-    const runToken = Symbol("turn");
     const turnId = generateId("turn");
+    const steering: ActiveTurnSteering = { turnId, accepting: true, requests: new Map() };
     const preTurnMessages = structuredClone(this.messages);
     const preTurnTrackerState = this.contextTracker.snapshotState();
     const preTurnTitle = this.title;
     let autoDerivedTitle: string | null = null;
+    const workspaceEffectEvents: WorkspaceEffectEvent[] = [];
+    const summarizeEffects = () => workspaceEffectEvents.length > 0
+      ? { workspaceEffects: summarizeWorkspaceEffects(workspaceEffectEvents, turnId) }
+      : {};
 
-    const controller = new AbortController();
-    let runClaimed = false;
+    const rollback = () => {
+      this.messages.splice(0, this.messages.length, ...preTurnMessages);
+      this.contextTracker.restoreState(preTurnTrackerState);
+      if (autoDerivedTitle !== null && this.title === autoDerivedTitle) {
+        this.title = preTurnTitle;
+      }
+    };
+
+    let interrupted: TurnOutcome | undefined;
+    const run = createSessionRun(turnId, () => {
+      const error = "Turn cancelled during session shutdown.";
+      const terminalEvent = this.finishRun(run, { status: "idle" }, {
+        type: "turn_failed", turnId, error, aborted: true, rolledBack: true,
+        ...discardSteering(steering, "cancelled"),
+      });
+      rollback();
+      interrupted = { status: "cancelled", ok: false, turnId, error, aborted: true, timedOut: false, ...summarizeEffects() };
+      if (terminalEvent) this.emitEvent(terminalEvent);
+      interrupt(interrupted);
+    });
+    const controller = run.controller;
+    let workspaceLease: ReturnType<typeof acquireWorkspaceLease> | undefined;
+    const publishTerminal = (event: StoredSessionEvent | undefined) => {
+      try {
+        workspaceLease?.release();
+      } finally {
+        if (event) this.emitEvent(event);
+      }
+    };
 
     try {
+      if (this.toolPolicy?.mode !== "read-only" && this.tools.some((tool) => !("access" in tool) || tool.access !== "read")) {
+        workspaceLease = acquireWorkspaceLease(this.cwd);
+      }
       // Atomically claim `status = 'running'` + `owner_pid` + `active_turn_id`
       // and append `user_message` WITHOUT overwriting `state_json` or tentative
       // auto-derived title so crash recovery cleanly restores pre-turn state.
@@ -718,12 +969,13 @@ export class AgentSession {
             type: "user_message",
             turnId,
             content: userText,
+            ...(followUpId !== undefined ? { followUpId } : {}),
           },
         },
       );
-      runClaimed = true;
-      this.activateRun(runToken, controller);
+      this.activateRun(run);
 
+      this.activeSteering = steering;
       if (this.title === DEFAULT_SESSION_TITLE) {
         autoDerivedTitle = deriveTitleFromPrompt(userText);
         this.title = autoDerivedTitle;
@@ -740,18 +992,49 @@ export class AgentSession {
         );
       }
 
+      let budgetCause: RunBudgetCause | undefined;
       for await (const event of runAgentLoop({
         provider: this.provider,
         model: this.model,
         system: this.systemPrompt,
         messages: this.messages,
         tools: this.tools,
+        toolPolicy: this.toolPolicy,
+        steering: {
+          deliverPending: (iteration) => {
+            // New submissions made by a delivery subscriber wait for the next batch.
+            for (const [requestId, request] of pendingSteeringRequests(steering)) {
+              controller.signal.throwIfAborted();
+              const stored = this.store.appendEvent(this.id, {
+                type: "steering_delivered", turnId, requestId, iteration,
+              });
+              request.delivered = true;
+              this.messages.push({ role: "user", content: request.content });
+              this.publishStoredEvent(stored);
+            }
+          },
+          continueAfterResponse: () => {
+            const pending = pendingSteeringRequests(steering).length > 0;
+            // Close input synchronously before returning a normal stop to the session.
+            if (!pending) steering.accepting = false;
+            return pending;
+          },
+        },
+        getToolOutput: (ref) => this.getToolOutput(ref),
+        recordWorkspaceEffect: (effect) => {
+          // A tool that returns after shutdown cannot write against a released claim.
+          if (interrupted) return;
+          const payload = { ...effect, turnId };
+          const observed = structuredClone(payload);
+          this.persistAndEmit(payload);
+          workspaceEffectEvents.push(observed);
+        },
         promptCaching: this.promptCaching,
         signal: controller.signal,
         turnTimeoutMs: this.turnTimeoutMs,
         contextTracker: this.contextTracker,
         autoCompact: { thresholdRatio: this.compactThreshold },
-        cwd: this.cwd,
+        cwd: workspaceLease?.cwd ?? this.cwd,
         sessionId: this.id,
       })) {
         if (controller.signal.aborted) {
@@ -774,12 +1057,14 @@ export class AgentSession {
         }
 
         if (event.type === "turn_end") {
+          if (event.stopReason === "max_tokens") budgetCause = "max_tokens";
           const lastMsg = this.messages.at(-1);
           if (lastMsg?.role === "assistant") {
+            const { providerMeta: _providerMeta, ...publicMessage } = lastMsg;
             this.persistAndEmit({
               type: "assistant_message",
               turnId,
-              message: structuredClone(lastMsg),
+              message: structuredClone(publicMessage),
             });
             if (controller.signal.aborted) {
               throw (
@@ -798,12 +1083,23 @@ export class AgentSession {
           continue;
         }
 
+        if (event.type === "max_iterations") budgetCause = "max_iterations";
+        if (event.type === "tool_end") {
+          const { capture, ...payload } = event;
+          this.persistAndEmit({
+            ...payload,
+            turnId,
+            ...(capture ? { outputRef: capture.ref } : {}),
+          }, capture);
+          continue;
+        }
         this.persistAndEmit({
           ...event,
           turnId,
         });
       }
 
+      steering.accepting = false;
       // Honour any late cancellation (e.g. triggered during `turn_end` delivery)
       // before committing the turn checkpoint.
       if (controller.signal.aborted) {
@@ -813,36 +1109,31 @@ export class AgentSession {
         );
       }
 
-      const { record: doneRecord, event: completedEvent } =
-        this.store.commitCheckpoint(
-          this.id,
-          {
-            status: "idle",
-            title: this.title,
-            state: this.snapshotState(),
-          },
-          { type: "turn_completed", turnId },
-        );
-
-      this.status = "idle";
-      this.syncRecordMeta(doneRecord);
-      this.clearActiveRun(runToken, controller);
-      if (completedEvent) this.emitEvent(completedEvent);
-      return { ok: true, turnId };
+      const terminalEvent = this.finishRun(run, {
+        status: "idle",
+        title: this.title,
+        state: this.snapshotState(),
+      }, budgetCause
+        ? {
+            type: "turn_incomplete",
+            turnId,
+            cause: budgetCause,
+            ...discardSteering(steering, "budget_exhausted"),
+          }
+        : { type: "turn_completed", turnId });
+      publishTerminal(terminalEvent);
+      return budgetCause
+        ? { status: "incomplete", ok: false, turnId, cause: budgetCause, aborted: false, timedOut: false, ...summarizeEffects() }
+        : { status: "completed", ok: true, turnId, ...summarizeEffects() };
     } catch (err) {
-      // Atomic rollback of in-memory state + checkpoint restoration
-      this.messages.splice(0, this.messages.length, ...preTurnMessages);
-      this.contextTracker.restoreState(preTurnTrackerState);
-      if (autoDerivedTitle !== null && this.title === autoDerivedTitle) {
-        this.title = preTurnTitle;
-      }
+      if (interrupted) return interrupted;
+      if (this.ownedRun !== run) throw err;
 
-      if (!runClaimed) {
-        throw err;
-      }
+      steering.accepting = false;
+      rollback();
 
       const aborted = controller.signal.aborted || isAbortError(err);
-      const timedOut = isTimeoutError(err);
+      const timedOut = !aborted && isTimeoutError(err);
       const errorMessage = aborted
         ? "Turn cancelled by user."
         : timedOut
@@ -853,62 +1144,72 @@ export class AgentSession {
             ? err.message
             : String(err);
 
-      const { record: rollbackRecord, event: failedEvent } =
-        this.store.commitCheckpoint(
-          this.id,
-          {
-            status: "idle",
-            title: this.title,
-            state: this.snapshotState(),
-          },
-          {
-            type: "turn_failed",
-            turnId,
-            error: errorMessage,
-            aborted,
-            rolledBack: true,
-          },
-        );
-
-      this.status = "idle";
-      this.syncRecordMeta(rollbackRecord);
-      this.clearActiveRun(runToken, controller);
-      if (failedEvent) this.emitEvent(failedEvent);
+      // The original checkpoint remains unchanged throughout the run.
+      const failedEvent = this.finishRun(run, { status: "idle" }, {
+        type: "turn_failed",
+        turnId,
+        error: errorMessage,
+        aborted,
+        ...(timedOut ? { timedOut: true } : {}),
+        rolledBack: true,
+        ...discardSteering(steering, aborted ? "cancelled" : "failed"),
+      });
+      publishTerminal(failedEvent);
 
       return {
+        status: aborted ? "cancelled" : "failed",
         ok: false,
         turnId,
         error: errorMessage,
         aborted,
         timedOut,
+        ...summarizeEffects(),
       };
     } finally {
-      this.clearActiveRun(runToken, controller);
+      try {
+        // Forced shutdown can settle the public outcome before a tool unwinds.
+        workspaceLease?.release();
+      } finally {
+        this.clearActiveRun(run);
+      }
     }
   }
 
-  private activateRun(runToken: symbol, controller: AbortController): void {
-    let resolveRun!: () => void;
-    const settled = new Promise<void>((resolve) => {
-      resolveRun = resolve;
-    });
-    this.activeTurnController = controller;
-    this.activeRunToken = runToken;
-    this.activeRunPromise = settled;
-    this.activeRunResolve = resolveRun;
+  private activateRun(run: SessionRun): void {
+    this.activeRun = run;
+    this.ownedRun = run;
     this.status = "running";
   }
 
-  private clearActiveRun(runToken: symbol, controller: AbortController): void {
-    if (this.activeTurnController === controller) {
-      this.activeTurnController = null;
+  private finishRun(
+    run: SessionRun,
+    patch: SessionCheckpointPatch,
+    payload?: CheckpointSessionEventPayload,
+  ): StoredSessionEvent | undefined {
+    let event: StoredSessionEvent | undefined;
+    try {
+      const committed = this.store.commitCheckpoint(this.id, patch, payload, {
+        expectedRun: { turnId: run.turnId },
+      });
+      this.syncRecordMeta(committed.record);
+      event = committed.event;
+    } catch (error) {
+      // Another owner already recovered this claim. Retire the closing instance
+      // without touching the replacement's checkpoint or publishing a duplicate.
+      if (!this.closing || !(error instanceof SessionRunConflictError)) throw error;
     }
-    if (this.activeRunToken === runToken) {
-      const resolve = this.activeRunResolve;
-      this.activeRunToken = null;
-      this.activeRunPromise = null;
-      this.activeRunResolve = null;
-      resolve?.();
+    this.ownedRun = null;
+    this.status = "idle";
+    this.clearActiveRun(run);
+    this.kickFollowUpDrain();
+    return event;
+  }
+
+  private clearActiveRun(run: SessionRun): void {
+    if (this.activeRun === run) {
+      this.activeSteering = null;
+      this.activeRun = null;
+      run.settle();
     }
   }
 
@@ -920,12 +1221,15 @@ export class AgentSession {
 
   private assertIdle(): void {
     if (this.status === "running") {
+      if (this.hasOwnedRun && !this.hasActiveRun) {
+        throw new SessionRunConflictError(`Session "${this.id}" still owns a run whose terminal checkpoint failed.`);
+      }
       if (!this.hasActiveRun) {
-        throw new Error(
+        throw new SessionRunConflictError(
           `Session "${this.id}" is already running a turn in another process. Run /resume ${this.id} to refresh once it finishes.`,
         );
       }
-      throw new Error(
+      throw new SessionRunConflictError(
         `Session "${this.id}" is already running a turn. Cancel or wait for it to finish.`,
       );
     }
@@ -945,12 +1249,17 @@ export class AgentSession {
 
   private persistAndEmit(
     payload: MidTurnSessionEventPayload,
+    capture?: CapturedToolOutput,
   ): StoredSessionEvent {
-    const stored = this.store.appendEvent(this.id, payload);
+    const stored = this.store.appendEvent(this.id, payload, capture);
+    this.publishStoredEvent(stored);
+    return stored;
+  }
+
+  private publishStoredEvent(stored: StoredSessionEvent): void {
     this.lastSeq = stored.seq;
     this.updatedAt = stored.createdAt;
     this.emitEvent(stored);
-    return stored;
   }
 
   private emitEvent(event: SessionEvent): void {
@@ -1001,6 +1310,7 @@ export interface SessionManagerOptions {
   resolveProvider?: (providerId: string) => LLMProvider;
   /** Build the toolset for a session's working directory. */
   createTools?: (cwd: string) => ToolsetBundle;
+  toolPolicy?: ToolPolicy;
   baseSystemPrompt?: string;
   defaultTurnTimeoutMs?: number;
   defaultCompactThreshold?: number;
@@ -1019,8 +1329,8 @@ export interface CreateSessionOptions {
   contextWindowOverride?: number | null;
 }
 
-function defaultToolsetFactory(cwd: string): ToolsetBundle {
-  const registry = createDefaultToolRegistry(cwd);
+function defaultToolsetFactory(): ToolsetBundle {
+  const registry = createDefaultToolRegistry();
   return {
     tools: registry.toLoopTools(),
     deferredHint: registry.deferredSummary(),
@@ -1043,6 +1353,7 @@ export class SessionManager {
 
   private readonly resolveProviderFn: (providerId: string) => LLMProvider;
   private readonly createToolsFn: (cwd: string) => ToolsetBundle;
+  private readonly toolPolicy?: ToolPolicy;
   private readonly baseSystemPrompt: string;
   private readonly defaultTurnTimeoutMs?: number;
   private readonly defaultCompactThreshold: number;
@@ -1050,7 +1361,7 @@ export class SessionManager {
   private readonly modelCatalog?: ModelCatalog;
   private readonly liveSessions = new Map<string, AgentSession>();
   private closing = false;
-  private storeClosed = false;
+  private forcedClose = false;
   private closePromise: Promise<void> | null = null;
 
   constructor(options: SessionManagerOptions) {
@@ -1060,6 +1371,7 @@ export class SessionManager {
       options.resolveProvider ??
       ((providerId) => createProviderById(providerId, env).provider);
     this.createToolsFn = options.createTools ?? defaultToolsetFactory;
+    this.toolPolicy = options.toolPolicy ? { ...options.toolPolicy } : undefined;
     this.baseSystemPrompt =
       options.baseSystemPrompt ?? DEFAULT_BASE_SYSTEM_PROMPT;
     this.defaultTurnTimeoutMs = options.defaultTurnTimeoutMs;
@@ -1136,7 +1448,7 @@ export class SessionManager {
     const query = idOrPrefix.trim();
     if (!query) return null;
 
-    if (this.liveSessions.has(query) || this.store.getSession(query)) {
+    if (this.liveSessions.has(query) || this.store.getSessionRecord(query)) {
       return query;
     }
 
@@ -1178,9 +1490,9 @@ export class SessionManager {
     const cached = this.liveSessions.get(resolvedId);
     if (cached) {
       if (!options?.reload) return cached;
-      if (cached.hasActiveRun) {
+      if (cached.hasOwnedRun) {
         throw new Error(
-          `Cannot reload running session "${resolvedId}". Cancel or wait for it to finish.`,
+          `Cannot reload running session "${resolvedId}". Its current run still holds the store claim.`,
         );
       }
     }
@@ -1220,9 +1532,9 @@ export class SessionManager {
     if (!resolvedId) return false;
 
     const cached = this.liveSessions.get(resolvedId);
-    if (cached?.hasActiveRun) {
+    if (cached?.hasOwnedRun) {
       throw new Error(
-        `Cannot delete running session "${resolvedId}". Cancel it first.`,
+        `Cannot delete running session "${resolvedId}". Its current run still holds the store claim.`,
       );
     }
 
@@ -1234,6 +1546,11 @@ export class SessionManager {
     return deleted;
   }
 
+  /** Whether shutdown had to fence a persistent claim outside its normal settlement. */
+  get didForceClose(): boolean {
+    return this.forcedClose;
+  }
+
   close(options: { timeoutMs?: number } = {}): Promise<void> {
     if (this.closePromise) {
       return this.closePromise;
@@ -1243,41 +1560,49 @@ export class SessionManager {
     const timeoutMs = options.timeoutMs ?? 5_000;
     const sessions = [...this.liveSessions.values()];
 
-    this.closePromise = (async () => {
+    const closePromise = (async () => {
       // Yield one microtask so `this.closePromise` is assigned before
       // synchronous `beginClose()` abort listeners can re-enter `close()`.
       await Promise.resolve();
-      try {
-        const waitAll = Promise.allSettled(
-          sessions.map((s) => s.waitForIdle()),
-        );
-        if (timeoutMs > 0) {
-          let timer: ReturnType<typeof setTimeout> | undefined;
+      const waitAll = Promise.all(sessions.map((session) => session.waitForIdle()));
+      if (timeoutMs > 0) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
           await Promise.race([
             waitAll,
-            new Promise<void>((resolve) => {
-              timer = setTimeout(resolve, timeoutMs);
-              timer.unref?.();
-            }),
+            new Promise<void>((resolve) => { timer = setTimeout(resolve, timeoutMs); }),
           ]);
-          if (timer) clearTimeout(timer);
-        } else {
-          await waitAll;
+        } finally {
+          clearTimeout(timer);
         }
-      } finally {
-        this.liveSessions.clear();
-        if (!this.storeClosed) {
-          this.storeClosed = true;
-          this.store.close();
+      } else {
+        await waitAll;
+      }
+
+      const failures: unknown[] = [];
+      for (const session of sessions) {
+        try {
+          if (session.interruptClosingRun()) this.forcedClose = true;
+        } catch (error) {
+          failures.push(error);
         }
       }
+      if (failures.length === 1) throw failures[0];
+      if (failures.length > 1) throw new AggregateError(failures, "Could not finalize interrupted sessions.");
+      this.store.close();
+      this.liveSessions.clear();
     })();
+    this.closePromise = closePromise;
+    void closePromise.catch(() => {
+      // A failed checkpoint must leave the handle open and make shutdown retryable.
+      if (this.closePromise === closePromise) this.closePromise = null;
+    });
 
     for (const session of sessions) {
       session.beginClose();
     }
 
-    return this.closePromise;
+    return closePromise;
   }
 
   private assertNotClosing(): void {
@@ -1294,6 +1619,7 @@ export class SessionManager {
       store: this.store,
       provider,
       toolset: this.createToolsFn(persisted.record.cwd),
+      toolPolicy: this.toolPolicy,
       baseSystemPrompt: this.baseSystemPrompt,
       turnTimeoutMs: this.defaultTurnTimeoutMs,
       compactThreshold: this.defaultCompactThreshold,

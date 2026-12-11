@@ -1,6 +1,8 @@
-import "dotenv/config";
+import { Console } from "node:console";
+import { once } from "node:events";
 import path from "node:path";
-import { stdin as input, stdout as output } from "node:process";
+import { stderr, stdin as input, stdout as output } from "node:process";
+import { config as loadEnv } from "dotenv";
 import { DEFAULT_COMPACT_THRESHOLD, parseCompactArgs } from "./context.js";
 import {
   getAllowedModels,
@@ -13,7 +15,10 @@ import {
 import { createProviderById } from "./providers/registry.js";
 import { AgentSession, SessionManager } from "./session.js";
 import { SqliteSessionStore, defaultSessionDbPath } from "./store.js";
+import { startLocalDaemon, type LocalDaemon } from "./transport/daemon.js";
+import type { ToolPolicy } from "./types.js";
 import { createChalkRenderer } from "./ui/chalk-renderer.js";
+import { runJsonlExec } from "./ui/jsonl.js";
 import {
   pickModelForProvider,
   pickProviderAndModel,
@@ -21,10 +26,27 @@ import {
 import type { Renderer } from "./ui/renderer.js";
 import { TerminalController } from "./ui/terminal.js";
 
+const args = process.argv.slice(process.argv[2] === "--" ? 3 : 2);
+const execMode = args[0] === "exec";
+const serveMode = args[0] === "serve";
+if (execMode || serveMode) {
+  // The CLI owns stdout in machine mode, including when SDK logging is enabled.
+  globalThis.console = new Console(stderr, stderr);
+  loadEnv({ quiet: true, debug: false });
+} else {
+  await import("dotenv/config");
+}
+
 const DEFAULT_TURN_TIMEOUT_MS = Number(process.env.TURN_TIMEOUT_MS) || 120_000;
 const ENV_CONTEXT_WINDOW = Number(process.env.CONTEXT_WINDOW) || undefined;
 const COMPACT_THRESHOLD =
   Number(process.env.COMPACT_THRESHOLD) || DEFAULT_COMPACT_THRESHOLD;
+const sessionDefaults = {
+  defaultTurnTimeoutMs: DEFAULT_TURN_TIMEOUT_MS,
+  defaultCompactThreshold: COMPACT_THRESHOLD,
+  defaultContextWindowOverride: ENV_CONTEXT_WINDOW,
+  env: process.env,
+};
 
 interface CliOptions {
   resumeId?: string;
@@ -32,25 +54,42 @@ interface CliOptions {
   cwd?: string;
   dbPath?: string;
   configPath?: string;
+  prompt?: string;
+  json?: boolean;
+  ephemeral?: boolean;
+  toolPolicy?: ToolPolicy;
+  port?: number;
   help: boolean;
 }
 
-function parseCliArgs(argv: string[]): CliOptions {
+function parseCliArgs(argv: string[], mode: "interactive" | "exec" | "serve"): CliOptions {
+  const exec = mode === "exec";
   const opts: CliOptions = { continueLatest: false, help: false };
+  const setPrompt = (value: string) => {
+    if (opts.prompt !== undefined) throw new Error("Pass the prompt as one argument or through stdin.");
+    opts.prompt = value;
+  };
+
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
-    if (arg === "--" && i === 0) {
-      continue;
-    }
     if (arg === "--help" || arg === "-h") {
       opts.help = true;
-    } else if (arg === "--continue" || arg === "-c") {
+    } else if (exec && arg === "--json") {
+      opts.json = true;
+    } else if (exec && arg === "--ephemeral") {
+      opts.ephemeral = true;
+    } else if (exec && arg === "--") {
+      const rest = argv.slice(i + 1);
+      if (rest.length > 1) throw new Error("Pass the prompt as one argument or through stdin.");
+      if (rest[0] !== undefined) setPrompt(rest[0]);
+      break;
+    } else if (mode === "interactive" && (arg === "--continue" || arg === "-c")) {
       opts.continueLatest = true;
-    } else if (arg === "--resume" || arg === "-r") {
+    } else if (mode === "interactive" && (arg === "--resume" || arg === "-r")) {
       const value = argv[++i];
       if (!value) throw new Error(`Missing session id after ${arg}`);
       opts.resumeId = value;
-    } else if (arg.startsWith("--resume=")) {
+    } else if (mode === "interactive" && arg.startsWith("--resume=")) {
       const value = arg.slice("--resume=".length).trim();
       if (!value) throw new Error("Missing session id in --resume=<id>");
       opts.resumeId = value;
@@ -78,15 +117,32 @@ function parseCliArgs(argv: string[]): CliOptions {
       const value = arg.slice("--config=".length).trim();
       if (!value) throw new Error("Missing config path in --config=<path>");
       opts.configPath = value;
+    } else if (mode === "serve" && (arg === "--port" || arg.startsWith("--port="))) {
+      const value = arg === "--port" ? argv[++i] : arg.slice("--port=".length);
+      const port = Number(value);
+      if (!value || !/^\d+$/.test(value) || !Number.isSafeInteger(port) || port > 65_535) {
+        throw new Error("--port requires an integer between 0 and 65535.");
+      }
+      opts.port = port;
+    } else if (arg === "--sandbox" || arg.startsWith("--sandbox=")) {
+      const mode = arg === "--sandbox" ? argv[++i] : arg.slice("--sandbox=".length);
+      if (mode !== "read-only" && mode !== "workspace-write") {
+        throw new Error("--sandbox requires read-only or workspace-write.");
+      }
+      opts.toolPolicy = { mode, shellSandbox: "required" };
+    } else if (exec && !arg.startsWith("-")) {
+      setPrompt(arg);
     } else {
       throw new Error(`Unknown CLI argument: ${arg}`);
     }
   }
+  if (exec && !opts.help && !opts.json) throw new Error("Specify --json with exec.");
+  if (opts.ephemeral && opts.dbPath) throw new Error("Use either --ephemeral or --db.");
   return opts;
 }
 
-function printUsage(): void {
-  output.write(
+function printUsage(stream: NodeJS.WriteStream = output): void {
+  stream.write(
     [
       "Usage: my-pie [options]",
       "",
@@ -96,18 +152,51 @@ function printUsage(): void {
       "  --cwd <dir>         Working directory for a new session (default: cwd)",
       "  --db <path>         SQLite session database path (default: ~/.my-pie/sessions.db)",
       "  --config <path>     Model catalog config path (default: bundled models.json)",
+      "  --sandbox <mode>    Require macOS Bash sandbox (read-only or workspace-write)",
       "  -h, --help          Show this help message",
+      "",
+      "One-shot JSONL mode:",
+      "  my-pie exec --json [--cwd <dir>] [--config <path>] [--sandbox <mode>] [--db <path> | --ephemeral] [--] [prompt]",
+      "  Omit the prompt to read from piped stdin. The session is ephemeral unless --db is set.",
+      "Local HTTP and SSE daemon:",
+      "  my-pie serve [--port <port>] [--cwd <dir>] [--db <path>] [--config <path>] [--sandbox <mode>]",
       "",
     ].join("\n"),
   );
 }
 
 async function main() {
+  if (serveMode) {
+    try {
+      const cli = parseCliArgs(args.slice(1), "serve");
+      if (cli.help) printUsage();
+      else process.exitCode = await runDaemonCli(cli);
+    } catch (err) {
+      // A fatal shutdown error may leave an unresponsive adapter holding the
+      // event loop open. Give the diagnostic a bounded flush before exiting.
+      const exit = () => process.exit(1);
+      setTimeout(exit, 1_000);
+      stderr.write(`${err instanceof Error ? err.message : String(err)}\n`, exit);
+    }
+    return;
+  }
+  if (execMode) {
+    try {
+      const cli = parseCliArgs(args.slice(1), "exec");
+      if (cli.help) printUsage(stderr);
+      else process.exitCode = await runJsonlExec(cli, { ...sessionDefaults, toolPolicy: cli.toolPolicy });
+    } catch (err) {
+      stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
+      process.exitCode = 1;
+    }
+    return;
+  }
+
   const renderer: Renderer = createChalkRenderer();
 
   let cli: CliOptions;
   try {
-    cli = parseCliArgs(process.argv.slice(2));
+    cli = parseCliArgs(args, "interactive");
   } catch (err) {
     renderer.renderError(err instanceof Error ? err.message : String(err));
     printUsage();
@@ -134,11 +223,9 @@ async function main() {
   const store = new SqliteSessionStore(dbPath);
   const manager = new SessionManager({
     store,
-    defaultTurnTimeoutMs: DEFAULT_TURN_TIMEOUT_MS,
-    defaultCompactThreshold: COMPACT_THRESHOLD,
-    defaultContextWindowOverride: ENV_CONTEXT_WINDOW,
+    ...sessionDefaults,
     modelCatalog: catalog,
-    env: process.env,
+    toolPolicy: cli.toolPolicy,
   });
 
   if (manager.recoveredInterruptedCount > 0) {
@@ -203,7 +290,6 @@ async function main() {
         case "tool_end":
         case "compaction":
         case "turn_end":
-        case "max_iterations":
           renderer.renderEvent(event);
           break;
         default:
@@ -274,6 +360,19 @@ async function main() {
           manager.listSessions({ limit: 20 }),
           activeSession.id,
         );
+        continue;
+      }
+
+      if (userInput === "/instructions") {
+        const { root, sources } = activeSession.getProjectInstructions();
+        if (sources.length === 0) renderer.renderInfo(`No AGENTS.md instructions under ${root}.`);
+        else {
+          renderer.renderInfo(`Project instructions under ${root}, in precedence order:`);
+          for (const source of sources) {
+            const note = source.skipped ?? (source.truncated ? "truncated" : undefined);
+            renderer.renderInfo(`  ${source.path}${note ? ` (${note})` : ""}`);
+          }
+        }
         continue;
       }
 
@@ -658,8 +757,11 @@ async function main() {
 
       try {
         const outcome = await activeSession.sendMessage(userInput);
-        if (!outcome.ok) {
-          if (outcome.aborted) {
+        if (outcome.status === "incomplete") {
+          const limit = outcome.cause === "max_tokens" ? "model output limit" : "iteration limit";
+          renderer.renderInfo(`Reached the ${limit}. Partial progress was saved.`);
+        } else if (!outcome.ok) {
+          if (outcome.status === "cancelled") {
             renderer.renderInfo("Turn cancelled (history rolled back).");
           } else if (outcome.timedOut) {
             renderer.renderError(
@@ -685,6 +787,60 @@ async function main() {
   if (shutdownSignal) {
     process.kill(process.pid, shutdownSignal);
   }
+}
+
+async function runDaemonCli(cli: CliOptions): Promise<number> {
+  const catalog = loadModelCatalog({ configPath: cli.configPath, env: process.env });
+  const shutdown = new AbortController();
+  let exitCode = 0;
+  const stop = (code: number) => {
+    if (shutdown.signal.aborted) return;
+    exitCode = code;
+    shutdown.abort();
+  };
+  const onInt = () => stop(130);
+  const onTerm = () => stop(143);
+  process.on("SIGINT", onInt);
+  process.on("SIGTERM", onTerm);
+
+  let daemon: LocalDaemon | undefined;
+  try {
+    daemon = await startLocalDaemon({
+      dbPath: cli.dbPath ?? defaultSessionDbPath(process.env),
+      port: cli.port,
+      signal: shutdown.signal,
+      createManager: (dbPath) => {
+        const store = new SqliteSessionStore(dbPath);
+        try {
+          return new SessionManager({
+            store,
+            ...sessionDefaults,
+            modelCatalog: catalog,
+            toolPolicy: cli.toolPolicy,
+          });
+        } catch (err) {
+          store.close();
+          throw err;
+        }
+      },
+      createSession: (manager, cwd) => createInitialSession(manager, catalog, cwd ?? cli.cwd),
+    });
+    if (!shutdown.signal.aborted) {
+      output.write(`${JSON.stringify({ url: daemon.url })}\n`);
+      await once(shutdown.signal, "abort");
+    }
+  } catch (err) {
+    if (!shutdown.signal.aborted) throw err;
+  } finally {
+    try {
+      await daemon?.close();
+    } finally {
+      process.off("SIGINT", onInt);
+      process.off("SIGTERM", onTerm);
+    }
+  }
+  if (daemon?.didForceClose) process.exit(exitCode);
+  return exitCode;
 }
 
 function createInitialSession(

@@ -10,7 +10,7 @@ flowchart LR
     Registry -. "only when deferred > 0" .-> Meta["Meta-Tools<br/>tool_search, tool_call"]
     Eager --> Req["Immutable request.tools[]<br/>(cached from turn 1)"]
     Meta -.-> Req
-    Meta -. "lookup & Zod validate" .-> Deferred["Future Deferred Tools<br/>MCP servers, SaaS APIs,<br/>host plugins..."]
+    Meta -. "resolve · validate · authorize" .-> Deferred["Future Deferred Tools<br/>MCP servers, SaaS APIs,<br/>host plugins..."]
 ```
 
 ## Two Tiers
@@ -29,11 +29,15 @@ Instead:
 1. `ToolRegistry.toLoopTools()` produces a **fixed, deterministic** `ToolDefinition[]` once at startup. With zero deferred tools (the default), it emits strictly the 5 eager core tools. When deferred tools are registered, it appends `tool_search` and `tool_call`.
 2. `tool_search` returns matching deferred schemas as an ordinary `tool_result` appended to `messages` — leaving the cached prefix untouched.
 3. `ToolRegistry.deferredSummary()` returns `""` when no deferred tools exist, or a short **static** 1-line-per-category hint for the system prompt when deferred capabilities are present.
-4. `tool_call` validates `arguments` against the deferred tool's Zod schema before executing; invalid arguments throw and are returned to the model with `is_error: true` by `src/loop.ts`.
+4. `tool_call` resolves the deferred capability by name. The shared dispatcher validates its arguments, checks the resolved tool against the session policy, and invokes the executor after checking cancellation. The provider still sees the original tool call ID and name.
 
-## Zero Changes to the Core Loop
+## Tool execution policy
 
-Because `tool_search` and `tool_call` are ordinary `ToolDefinition`s, `src/loop.ts` and `src/providers/*` know nothing about deferred loading. Adding an MCP server or plugin later is just:
+Both eager and deferred capabilities use the same dispatcher. Discovery reveals schemas and execution receives its own authorization decision, including a direct `tool_call` for a known name. `SessionManager` accepts a host-selected `toolPolicy`. Workspace-write permits the workspace tools. Read-only permits tools declared as reads by trusted tool definitions. An optional authorizer can further restrict a resolved call based on its validated input and session workspace.
+
+Denied calls surface `tool_end.denial` with the resolved tool name, policy mode, and reason. The paired tool result carries the same denial and a message the model can use to adjust. Provider schema arrays stay fixed throughout the session.
+
+The registry owns the deferred lookup. The loop uses the dispatcher's generic routing support, and provider adapters still serialize the public schemas. To register a deferred capability, use:
 
 ```ts
 registry.deferred(myTool, "mcp:github");

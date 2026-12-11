@@ -71,7 +71,23 @@ Every reliability invariant established in [05-sessions-and-persistence-retro.md
 
 ---
 
-## 4. Verification Coverage (`src/verify.ts`)
+## 4. Bash filesystem and network policies
+
+Use `--sandbox workspace-write` or `--sandbox read-only` in the interactive CLI or with `exec --json`. Both modes require macOS Seatbelt and apply it to Bash and its descendants. If Seatbelt is absent or unavailable inside an enclosing sandbox, the tool reports that it cannot launch the command.
+
+- `workspace-write` permits Bash writes under the physical workspace root and a private per-command scratch directory. Other filesystem writes are denied apart from `/dev/null`.
+- `read-only` permits Bash writes only in its private scratch directory and to `/dev/null`. The tool policy also denies direct workspace mutations from `write_file` and `edit_file`.
+- Both modes allow files visible to the current user to be read and deny connections, including to localhost. The private scratch directory supplies `HOME` and `TMPDIR` and is cleaned up when the command settles.
+
+Bash receives a fixed environment allowlist in every mode. It inherits `PATH`, locale settings, `TERM`, and `TZ`. The compatibility path without `--sandbox` also inherits `HOME` and `TMPDIR` and runs with the host account's filesystem and network permissions. Provider API keys and shell startup injection variables such as `BASH_ENV` are excluded from the child environment.
+
+The Seatbelt test uses disposable paths and a loopback listener and checks fail-closed behavior when the host prevents nesting. On macOS, the following command requires the enforcement tests to run in full:
+
+```sh
+MY_PIE_REQUIRE_SEATBELT_TEST=1 node --import tsx --test-name-pattern='Bash filters' src/verify.ts
+```
+
+## 5. Verification Coverage (`src/verify.ts`)
 
 Three new adversarial suites validate this pass alongside all 14 prior suites:
 - **`verifyFiveToolCoreSurfaceAndSymlinkContainment`**: asserts exact 5-tool default surface, `read_file` `offset`/`limit` & EOF handling, symlink escape rejection across all tools, valid relative in-workspace symlinks on macOS, symlink-cycle safety in `grep`, binary guards, and pre-write abort.

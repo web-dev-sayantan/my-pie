@@ -1,13 +1,14 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { toToolJsonSchema } from "../tools.js";
+import { normalizeStreamTimeouts } from "./stream-timeouts.js";
 import type {
   LLMProvider,
   Message,
   ModelTurnRequest,
-  ProviderStreamEvent,
   StopReason,
   ToolCall,
   ToolOutput,
+  TokenUsageField,
 } from "../types.js";
 
 export type AnthropicStreamParams = Parameters<Anthropic["messages"]["stream"]>[0];
@@ -19,6 +20,7 @@ function mapStopReason(reason: Anthropic.Message["stop_reason"]): StopReason {
     case "tool_use":
       return "tool_use";
     case "end_turn":
+    case "stop_sequence":
       return "end_turn";
     case "max_tokens":
       return "max_tokens";
@@ -191,9 +193,7 @@ export function createAnthropicProvider(
       return ids;
     },
 
-    async *streamTurn(
-      request: ModelTurnRequest,
-    ): AsyncGenerator<ProviderStreamEvent, void, void> {
+    streamTurn: normalizeStreamTimeouts(Anthropic.APIConnectionTimeoutError, async function* (request) {
       const params = buildAnthropicRequest(request);
       const stream = client.messages.stream(params, {
         signal: request.signal,
@@ -235,6 +235,9 @@ export function createAnthropicProvider(
 
       const cacheReadTokens = response.usage.cache_read_input_tokens ?? 0;
       const cacheWriteTokens = response.usage.cache_creation_input_tokens ?? 0;
+      const unreported: TokenUsageField[] = [];
+      if (response.usage.cache_read_input_tokens == null) unreported.push("cacheReadTokens");
+      if (response.usage.cache_creation_input_tokens == null) unreported.push("cacheWriteTokens");
 
       yield {
         type: "response_complete",
@@ -248,8 +251,9 @@ export function createAnthropicProvider(
           outputTokens: response.usage.output_tokens,
           cacheReadTokens,
           cacheWriteTokens,
+          ...(unreported.length > 0 ? { unreported } : {}),
         },
       };
-    },
+    }),
   };
 }

@@ -1,4 +1,5 @@
 import { toToolJsonSchema } from "./tools.js";
+import { TOOL_OUTPUT_PATH_PREFIX } from "./tool-output.js";
 import {
   extractToolAttachments,
   formatByteSize,
@@ -25,6 +26,23 @@ export const DEFAULT_KEEP_TAIL_RATIO = 0.2;
 export const IMAGE_TOKEN_ESTIMATE = 1_600;
 
 const CLEARED_PREFIX = "[cleared";
+
+/** Rehydrate old masked observations without their obsolete retry advice. */
+export function cloneCompactedHistory(messages: Message[]): Message[] {
+  const copy = structuredClone(messages);
+  for (const message of copy) {
+    if (message.role !== "tool_results") continue;
+    for (const result of message.results) {
+      if (typeof result.output === "string" && result.output.startsWith(CLEARED_PREFIX)) {
+        result.output = result.output.replace(
+          /; re-run tool if exact output is needed\]$/,
+          "; original capture unavailable]",
+        );
+      }
+    }
+  }
+  return copy;
+}
 
 export interface CompactionStats {
   count: number;
@@ -239,7 +257,10 @@ export class ContextTracker {
    * (NOT a cumulative sum across turns, since every turn resends the prefix).
    */
   recordTurnUsage(usage: TokenUsage, messageCountAfterTurn: number): void {
-    if (usage.promptTokens > 0) {
+    if (
+      usage.promptTokens > 0 &&
+      !usage.unreported?.some((field) => field === "promptTokens" || field === "outputTokens")
+    ) {
       this.lastExactTotalTokens = usage.promptTokens + usage.outputTokens;
       this.messagesLengthAtExact = messageCountAfterTurn;
     }
@@ -296,7 +317,7 @@ export class ContextTracker {
     this.lastExactTotalTokens = state.lastExactTotalTokens;
     this.messagesLengthAtExact = state.messagesLengthAtExact;
     this.lastPreCompactSnapshot = state.lastPreCompactSnapshot
-      ? structuredClone(state.lastPreCompactSnapshot)
+      ? cloneCompactedHistory(state.lastPreCompactSnapshot)
       : null;
     this.stats = { ...state.stats };
   }
@@ -401,8 +422,12 @@ function buildToolStub(
   hint: string,
   output: ToolOutput,
   isError: boolean,
+  outputRef?: string,
 ): string {
   const tag = isError ? "cleared error" : "cleared";
+  const retrieval = outputRef
+    ? `retrieve with read_file(${JSON.stringify({ path: TOOL_OUTPUT_PATH_PREFIX + outputRef })})`
+    : "original capture unavailable";
   if (typeof output === "string") {
     const lineCount = output.split("\n").length;
     const charCount = output.length.toLocaleString("en-US");
@@ -410,7 +435,7 @@ function buildToolStub(
       lineCount > 1
         ? `${lineCount} lines, ${charCount} chars`
         : `${charCount} chars`;
-    return `[${tag}: ${name}${hint} — ${size}; re-run tool if exact output is needed]`;
+    return `[${tag}: ${name}${hint} — ${size}; ${retrieval}]`;
   }
 
   const attachments = extractToolAttachments(output);
@@ -420,11 +445,11 @@ function buildToolStub(
       ", ",
     );
     const label = `${attachments.length} image${attachments.length === 1 ? "" : "s"} (${mediaTypes}, ${formatByteSize(totalBytes)})`;
-    return `[${tag}: ${name}${hint} — ${label}; re-run tool if exact output is needed]`;
+    return `[${tag}: ${name}${hint} — ${label}; ${retrieval}]`;
   }
 
   const text = formatToolOutputText(output);
-  return `[${tag}: ${name}${hint} — ${text.length.toLocaleString("en-US")} chars; re-run tool if exact output is needed]`;
+  return `[${tag}: ${name}${hint} — ${text.length.toLocaleString("en-US")} chars; ${retrieval}]`;
 }
 
 /**
@@ -489,6 +514,7 @@ export function maskToolOutputs(
           hint,
           result.output,
           result.isError,
+          result.outputRef,
         );
         if (stub.length >= result.output.length) {
           return result;
@@ -512,6 +538,7 @@ export function maskToolOutputs(
         hint,
         result.output,
         result.isError,
+        result.outputRef,
       );
       const beforePayloadChars = result.output.reduce(
         (sum, block) =>
@@ -632,6 +659,7 @@ export async function summarizeHistory(params: {
   ].join("\n");
 
   let summary = "";
+  params.signal?.throwIfAborted();
   for await (const event of params.provider.streamTurn({
     model: params.model,
     system: COMPACTION_SYSTEM_PROMPT,
@@ -641,10 +669,12 @@ export async function summarizeHistory(params: {
     promptCaching: false,
     signal: params.signal,
   })) {
+    params.signal?.throwIfAborted();
     if (event.type === "response_complete") {
       summary = event.assistantMessage.text.trim();
     }
   }
+  params.signal?.throwIfAborted();
 
   if (!summary) {
     throw new Error("Compaction model returned an empty summary.");
