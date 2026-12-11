@@ -19,6 +19,10 @@ Follow-up guardrails from [05-sessions-and-persistence-retro.md](./retros/05-ses
 - [x] **Git pre-commit hook running `pnpm check`**
   - Run `git config --local core.hooksPath .githooks` once per checkout to enable the tracked hook.
 
+## Hosted Verification
+
+- [x] Run `pnpm check (macOS)` on pull requests and pushes to `main` using the pinned Node and pnpm versions and a frozen lockfile. The job requires loopback and Seatbelt enforcement to run.
+
 ## Step 06 (HTTP + SSE Daemon) Pre-Flight Hard Walls
 
 - [x] **Single-daemon ownership lock**

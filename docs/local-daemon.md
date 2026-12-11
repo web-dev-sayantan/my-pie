@@ -12,7 +12,7 @@ Use the daemon from clients on the same machine. It accepts the loopback host an
 
 - `GET /sessions` lists saved sessions.
 - `POST /sessions` creates a session. Send `{}` or a JSON object with `cwd` to choose a workspace. The response is `201` with the session record.
-- `POST /sessions/<id>/messages` takes `{"content":"..."}` and returns `202` with `sessionId` and `turnId`. The daemon refreshes cached checkpoints changed by another process and recovers an interrupted turn whose owner has exited. A competing active turn or a write that races with the refresh returns `409`. Retry after the competing turn settles.
+- `POST /sessions/<id>/messages` takes `{"content":"..."}` and returns `202` with `sessionId` and `turnId`. The daemon refreshes cached checkpoints changed by another process and recovers an interrupted turn whose owner has exited. A competing turn in the same session or an overlapping workspace returns `409`, as does a write that races with the refresh. Retry after the competing turn settles.
 - `GET /sessions/<id>/events?afterSeq=0` streams SSE. Each frame contains a JSON session event. Persisted events have an SSE `id` equal to their sequence, and text deltas have no ID. The `Last-Event-ID` header takes precedence over the initial query parameter when reconnecting.
 - `POST /sessions/<id>/cancel` takes `{"turnId":"..."}` and returns `202` if the active turn accepts cancellation. A stale turn ID returns `409`.
 

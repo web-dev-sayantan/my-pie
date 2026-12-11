@@ -34,6 +34,7 @@ import type {
 import { createDefaultToolRegistry } from "./tool-registry.js";
 import type { CapturedToolOutput } from "./tool-output.js";
 import { loadProjectInstructions } from "./project-instructions.js";
+import { acquireWorkspaceLease } from "./workspace-lease.js";
 import type { FollowUpEntry } from "./follow-ups.js";
 import type { LLMProvider, Message, RunBudgetCause, ToolDefinition, ToolPolicy } from "./types.js";
 import {
@@ -943,8 +944,19 @@ export class AgentSession {
       interrupt(interrupted);
     });
     const controller = run.controller;
+    let workspaceLease: ReturnType<typeof acquireWorkspaceLease> | undefined;
+    const publishTerminal = (event: StoredSessionEvent | undefined) => {
+      try {
+        workspaceLease?.release();
+      } finally {
+        if (event) this.emitEvent(event);
+      }
+    };
 
     try {
+      if (this.toolPolicy?.mode !== "read-only" && this.tools.some((tool) => !("access" in tool) || tool.access !== "read")) {
+        workspaceLease = acquireWorkspaceLease(this.cwd);
+      }
       // Atomically claim `status = 'running'` + `owner_pid` + `active_turn_id`
       // and append `user_message` WITHOUT overwriting `state_json` or tentative
       // auto-derived title so crash recovery cleanly restores pre-turn state.
@@ -1022,7 +1034,7 @@ export class AgentSession {
         turnTimeoutMs: this.turnTimeoutMs,
         contextTracker: this.contextTracker,
         autoCompact: { thresholdRatio: this.compactThreshold },
-        cwd: this.cwd,
+        cwd: workspaceLease?.cwd ?? this.cwd,
         sessionId: this.id,
       })) {
         if (controller.signal.aborted) {
@@ -1109,7 +1121,7 @@ export class AgentSession {
             ...discardSteering(steering, "budget_exhausted"),
           }
         : { type: "turn_completed", turnId });
-      if (terminalEvent) this.emitEvent(terminalEvent);
+      publishTerminal(terminalEvent);
       return budgetCause
         ? { status: "incomplete", ok: false, turnId, cause: budgetCause, aborted: false, timedOut: false, ...summarizeEffects() }
         : { status: "completed", ok: true, turnId, ...summarizeEffects() };
@@ -1142,7 +1154,7 @@ export class AgentSession {
         rolledBack: true,
         ...discardSteering(steering, aborted ? "cancelled" : "failed"),
       });
-      if (failedEvent) this.emitEvent(failedEvent);
+      publishTerminal(failedEvent);
 
       return {
         status: aborted ? "cancelled" : "failed",
@@ -1154,7 +1166,12 @@ export class AgentSession {
         ...summarizeEffects(),
       };
     } finally {
-      this.clearActiveRun(run);
+      try {
+        // Forced shutdown can settle the public outcome before a tool unwinds.
+        workspaceLease?.release();
+      } finally {
+        this.clearActiveRun(run);
+      }
     }
   }
 
@@ -1312,8 +1329,8 @@ export interface CreateSessionOptions {
   contextWindowOverride?: number | null;
 }
 
-function defaultToolsetFactory(cwd: string): ToolsetBundle {
-  const registry = createDefaultToolRegistry(cwd);
+function defaultToolsetFactory(): ToolsetBundle {
+  const registry = createDefaultToolRegistry();
   return {
     tools: registry.toLoopTools(),
     deferredHint: registry.deferredSummary(),

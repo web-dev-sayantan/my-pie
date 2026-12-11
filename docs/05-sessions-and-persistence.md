@@ -84,6 +84,14 @@ Because Node's built-in `DatabaseSync` (and `InMemorySessionStore`) executes **s
 
 ---
 
+### Workspace write ownership
+
+A write-capable turn claims its physical Git worktree root before starting. Outside Git it claims the physical working directory. Separate processes using different session databases still coordinate. Symlink aliases and overlapping workspace roots share the guard, while separate worktrees and read-only sessions can run concurrently.
+
+When another turn holds the workspace, retry after it settles or use a separate worktree. The daemon returns `409 Conflict`. The lease covers the turn's reads, writes, and terminal checkpoint. It stays held until any tool still unwinding during forced shutdown returns or the process exits. The guard coordinates My Pie turns. External editors and commands can still change the same files.
+
+On Unix, the coordination files live in `/tmp/my-pie-workspace-locks-<uid>` and their timestamps refresh on use. Old files can accumulate. Exclude this directory from live temporary-file cleanup and remove it only when all My Pie processes for that user are stopped.
+
 ### Steering a live turn
 
 Call `session.steer({ expectedTurnId, requestId, content })` on the process that owns the active turn. A retry of the same request ID and content receives a duplicate receipt without writing another event. The caller must submit a new message after a turn has settled.

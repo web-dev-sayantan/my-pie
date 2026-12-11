@@ -18,7 +18,8 @@ export interface ProjectInstructionSource {
   skipped?: string;
 }
 
-function workspaceDirectories(cwd: string): string[] {
+/** Physical working directory through its closest Git root, deepest first. */
+export function workspaceDirectories(cwd: string): string[] {
   const directories: string[] = [];
   let current = realpathSync(cwd);
   while (true) {

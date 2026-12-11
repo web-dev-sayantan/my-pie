@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { EventEmitter } from "node:events";
+import { EventEmitter, once } from "node:events";
 import fs from "node:fs/promises";
 import { createServer } from "node:net";
 import os from "node:os";
@@ -87,6 +87,7 @@ import {
   type PickerInputStream,
 } from "./ui/picker.js";
 import { TerminalController } from "./ui/terminal.js";
+import { acquireWorkspaceLease } from "./workspace-lease.js";
 
 /**
  * Notice how tiny a fake provider is now that `loop.ts` depends only on `LLMProvider`!
@@ -460,6 +461,217 @@ async function verifyWorkspaceEffects() {
     }
   } finally {
     await Promise.all([managerA.close(), managerB.close()]);
+    await fs.rm(cwd, { recursive: true, force: true });
+  }
+}
+
+async function verifyWorkspaceWriteOwnership(t: TestContext) {
+  const temp = await fs.mkdtemp(path.join(os.tmpdir(), "my-pie-workspace-owner-"));
+  const repo = path.join(temp, "repo");
+  const nested = path.join(repo, "nested");
+  const alias = path.join(temp, "alias");
+  const otherWorktree = path.join(temp, "other-worktree");
+  const otherNested = path.join(otherWorktree, "subdirectory");
+  const otherAlias = path.join(temp, "other-alias");
+  let release!: () => void;
+  let enter!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const entered = new Promise<void>((resolve) => { enter = resolve; });
+  const provider: LLMProvider = {
+    id: "workspace-owner-fixture",
+    async *streamTurn(request) {
+      const last = request.messages.at(-1);
+      const prompt = last?.role === "user" ? last.content : undefined;
+      if (prompt === "alpha") {
+        enter();
+        await held;
+      }
+      const toolCalls = prompt === "alpha" || prompt === "beta" ? [{
+        id: "edit", name: "edit_file",
+        input: { path: "shared.txt", target: prompt, replacement: prompt.toUpperCase() },
+      }] : [];
+      yield {
+        type: "response_complete",
+        assistantMessage: { role: "assistant", text: toolCalls.length ? "" : "Done", toolCalls },
+        stopReason: toolCalls.length ? "tool_use" : "end_turn",
+        usage: ZERO_USAGE,
+      };
+    },
+  };
+  const store = new SqliteSessionStore(path.join(temp, "first.db"));
+  const manager = new SessionManager({ store });
+  const peer = new SessionManager({ store: new SqliteSessionStore(path.join(temp, "second.db")) });
+  const reader = new SessionManager({ store: new InMemorySessionStore(), toolPolicy: { mode: "read-only" } });
+  try {
+    await Promise.all([
+      fs.mkdir(path.join(repo, ".git"), { recursive: true }),
+      fs.mkdir(nested, { recursive: true }),
+      fs.mkdir(otherNested, { recursive: true }),
+    ]);
+    await fs.writeFile(path.join(otherWorktree, ".git"), "gitdir: ../repo/.git/worktrees/other\n");
+    await fs.symlink(repo, alias, "dir");
+    await fs.symlink(otherNested, otherAlias, "dir");
+    const otherLease = acquireWorkspaceLease(otherWorktree);
+    try {
+      assert.throws(() => acquireWorkspaceLease(otherAlias), /overlapping workspace/);
+      acquireWorkspaceLease(repo).release();
+    } finally {
+      otherLease.release();
+    }
+    const sharedFile = path.join(repo, "shared.txt");
+    await fs.writeFile(sharedFile, "alpha\nbeta\n");
+    await fs.writeFile(path.join(otherWorktree, "shared.txt"), "alpha\nbeta\n");
+    assert.throws(() => acquireWorkspaceLease(sharedFile), { code: "ENOTDIR" });
+    assert.throws(() => acquireWorkspaceLease(path.join(temp, "missing")), { code: "ENOENT" });
+
+    const first = manager.createSession({ cwd: alias, provider, model: "fixture" });
+    const second = peer.createSession({ cwd: repo, provider, model: "fixture" });
+    const aliasedPeer = peer.createSession({ cwd: alias, provider, model: "fixture" });
+    const inNestedDirectory = peer.createSession({ cwd: nested, provider, model: "fixture" });
+    const inParentDirectory = peer.createSession({ cwd: temp, provider, model: "fixture" });
+    const readOnly = reader.createSession({ cwd: repo, provider, model: "fixture" });
+    const separate = peer.createSession({ cwd: otherWorktree, provider, model: "fixture" });
+    const queue = peer.createSession({ cwd: repo, provider, model: "fixture" });
+
+    // The workspace is already claimed when SQLite starts the turn. A failure
+    // inserting the start event must release it without changing the session.
+    const fault = new DatabaseSync(path.join(temp, "first.db"));
+    try {
+      fault.exec(`CREATE TRIGGER fail_workspace_start BEFORE INSERT ON session_events
+        WHEN NEW.type = 'user_message' BEGIN SELECT RAISE(ABORT, 'injected start failure'); END`);
+      await assert.rejects(first.sendMessage("start fails"), /injected start failure/);
+      assert.deepEqual(first.getEvents(), []);
+      assert.equal(first.getRecord().status, "idle");
+      assert.equal((await second.sendMessage("proof of release")).status, "completed");
+    } finally {
+      fault.exec("DROP TRIGGER IF EXISTS fail_workspace_start");
+      fault.close();
+    }
+
+    const commitCheckpoint = store.commitCheckpoint.bind(store);
+    t.mock.method(store, "commitCheckpoint", (...args: Parameters<typeof commitCheckpoint>) => {
+      if (args[2]?.type === "turn_failed" || args[2]?.type === "turn_completed") {
+        assert.throws(() => acquireWorkspaceLease(repo), /overlapping workspace/);
+      }
+      return commitCheckpoint(...args);
+    });
+    let retry: ReturnType<typeof second.sendMessage> | undefined;
+    let reentrantCompletion: ReturnType<typeof second.sendMessage> | undefined;
+    const unsubscribe = second.subscribe((event) => {
+      if (event.type !== "turn_completed") return;
+      unsubscribe();
+      reentrantCompletion = second.sendMessage("after the successful edit");
+    });
+    first.subscribe((event) => {
+      if (event.type === "tool_effect_result") first.cancel();
+      if (event.type === "turn_failed") retry = second.sendMessage("beta");
+    });
+    const beforeConflict = second.getEvents();
+    const inFlight = first.sendMessage("alpha");
+    await Promise.race([
+      entered,
+      inFlight.then((outcome) => assert.fail(`Writer settled early: ${outcome.status}`)),
+    ]);
+    for (const candidate of [second, aliasedPeer, inNestedDirectory, inParentDirectory]) {
+      await assert.rejects(candidate.sendMessage("blocked"), /already running.*overlapping workspace/);
+      assert.equal(candidate.getRecord().status, "idle");
+    }
+    assert.deepEqual(second.getEvents(), beforeConflict);
+    assert.equal(inNestedDirectory.getEvents().length, 0);
+    assert.equal(inParentDirectory.getEvents().length, 0);
+    assert.equal((await readOnly.sendMessage("read-only peer")).status, "completed");
+    assert.equal((await separate.sendMessage("independent worktree")).status, "completed");
+    queue.enqueueFollowUp({ requestId: "blocked-followup", content: "resume when the workspace is free" });
+    await assert.rejects(queue.resumeFollowUps(), /overlapping workspace/);
+    assert.equal(queue.getFollowUps()[0]?.status, "queued");
+    await fs.unlink(alias);
+    await fs.symlink(otherWorktree, alias, "dir");
+
+    release();
+    assert.equal((await inFlight).status, "cancelled");
+    assert.ok(retry, "The terminal callback should have started the next writer.");
+    assert.equal((await retry).status, "completed");
+    assert.ok(reentrantCompletion, "The successful turn should also release before notifying subscribers.");
+    assert.equal((await reentrantCompletion).status, "completed");
+    assert.equal(await fs.readFile(sharedFile, "utf8"), "ALPHA\nBETA\n");
+    assert.equal(await fs.readFile(path.join(otherWorktree, "shared.txt"), "utf8"), "alpha\nbeta\n");
+    await queue.resumeFollowUps();
+    assert.equal(queue.getFollowUps()[0]?.status, "started");
+    assert.equal(queue.getEvents().filter((event) => event.type === "turn_completed").length, 1);
+  } finally {
+    release();
+    await Promise.all([manager.close(), peer.close(), reader.close()]);
+    await fs.rm(temp, { recursive: true, force: true });
+  }
+}
+
+async function verifyWorkspaceLeaseAcrossProcesses() {
+  const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "my-pie-workspace-process-"));
+  const child = spawn(process.execPath, ["--import", import.meta.resolve("tsx"), "--input-type=module", "-e", `
+    import { acquireWorkspaceLease } from ${JSON.stringify(new URL("./workspace-lease.ts", import.meta.url).href)};
+    let lease = acquireWorkspaceLease(process.argv[1]);
+    process.stdin.on("data", (input) => {
+      if (String(input).trim() === "release") {
+        setTimeout(() => lease.release(), 10);
+      } else {
+        lease = acquireWorkspaceLease(process.argv[1]);
+        console.log("claimed");
+      }
+    });
+    console.log("ready");
+  `, cwd], { stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, TMPDIR: cwd } });
+  const lines = createInterface({ input: child.stdout });
+  const closed = once(child, "close");
+  const guard = setTimeout(() => child.kill("SIGKILL"), 5_000);
+  let stderr = "";
+  child.stderr.setEncoding("utf8").on("data", (data: string) => { stderr += data; });
+  try {
+    const ready = await Promise.race([once(lines, "line").then(([line]) => line), closed.then(() => null)]);
+    assert.equal(ready, "ready", stderr);
+    const nested = path.join(cwd, "nested");
+    await fs.mkdir(nested);
+    assert.throws(() => acquireWorkspaceLease(nested), /already running.*overlapping workspace/);
+    // An ancestor's temporary denial must be retried. A separate process
+    // releases the ancestor while this process is waiting inside SQLite.
+    child.stdin.write("release\n");
+    acquireWorkspaceLease(nested).release();
+    const claimed = once(lines, "line");
+    child.stdin.write("claim\n");
+    assert.equal(await Promise.race([claimed.then(([line]) => line), closed.then(() => null)]), "claimed", stderr);
+    assert.throws(() => acquireWorkspaceLease(nested), /already running.*overlapping workspace/);
+    child.kill("SIGKILL");
+    await closed;
+    acquireWorkspaceLease(nested).release();
+  } finally {
+    clearTimeout(guard);
+    lines.close();
+    child.kill("SIGKILL");
+    await closed.catch(() => {});
+    await fs.rm(cwd, { recursive: true, force: true });
+  }
+}
+
+async function verifyWorkspaceLeaseCleanup(t: TestContext) {
+  const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "my-pie-workspace-cleanup-"));
+  const lease = acquireWorkspaceLease(cwd);
+  const close = DatabaseSync.prototype.close;
+  let closeCount = 0;
+  const mock = t.mock.method(DatabaseSync.prototype, "close", function (this: DatabaseSync) {
+    close.call(this);
+    if (++closeCount === 1) throw new Error("injected close failure");
+  });
+  try {
+    assert.throws(lease.release, (error) => {
+      assert.ok(error instanceof AggregateError);
+      assert.match(String(error.errors[0]), /injected close failure/);
+      return true;
+    });
+    assert.ok(closeCount > 1, "Ancestor connections must still be closed.");
+    assert.doesNotThrow(lease.release);
+    assert.equal(mock.mock.callCount(), closeCount);
+  } finally {
+    mock.mock.restore();
+    lease.release();
     await fs.rm(cwd, { recursive: true, force: true });
   }
 }
@@ -1077,12 +1289,14 @@ async function verifyShutdownDeadlineFencesRun() {
     assert.equal(terminal?.type, "turn_failed");
     assert.deepEqual(terminal.discardedSteering, { requestIds: ["pending"], reason: "cancelled" });
 
+    assert.throws(() => acquireWorkspaceLease(cwd), /already running.*overlapping workspace/);
     const replacement = view.beginRun(session.id, { turnId: "replacement" });
     assert.throws(() => view.commitCheckpoint(session.id, { status: "idle" }, undefined, {
       expectedRun: { turnId },
     }), /expected run is no longer owned/);
     finishTool();
     await new Promise<void>((resolve) => setImmediate(resolve));
+    acquireWorkspaceLease(cwd).release();
     assert.equal(store.lateWriteAttempts, 0);
     assert.deepEqual(view.getSessionRecord(session.id), replacement.record);
   } finally {
@@ -6676,6 +6890,11 @@ async function verifyDaemonOwnership() {
   }
 }
 
+function loopbackUnavailable(code: string | undefined): boolean {
+  return process.env.MY_PIE_REQUIRE_LOOPBACK_TESTS !== "1" &&
+    (code === "EPERM" || code === "EACCES");
+}
+
 async function verifyLocalDaemon(t: TestContext) {
   const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "my-pie-daemon-"));
   const dbPath = path.join(cwd, "session.db");
@@ -6708,7 +6927,7 @@ async function verifyLocalDaemon(t: TestContext) {
         onError: (error) => reports.push(error),
       });
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "EPERM" || (error as NodeJS.ErrnoException).code === "EACCES") {
+      if (loopbackUnavailable((error as NodeJS.ErrnoException).code)) {
         // The ownership lease must also be released when listen fails.
         acquireDaemonLease(dbPath).release();
         t.skip("This process cannot bind loopback sockets.");
@@ -6745,6 +6964,12 @@ async function verifyLocalDaemon(t: TestContext) {
     assert.equal(iteration?.type, "iteration_start");
     assert.equal((await live.next())?.type, "text_delta");
     assert.equal((await daemonPost(`${endpoint}/messages`, { content: "competes" })).status, 409);
+    const overlapping = await daemonPost(`${daemon.url}/sessions`, {});
+    assert.equal(overlapping.status, 201);
+    const overlapId = (await overlapping.json() as { session: { id: string } }).session.id;
+    const conflict = await daemonPost(`${daemon.url}/sessions/${overlapId}/messages`, { content: "shares the workspace" });
+    assert.equal(conflict.status, 409);
+    assert.match((await conflict.json() as { error: string }).error, /overlapping workspace/);
     assert.equal((await daemonPost(`${endpoint}/cancel`, { turnId: "stale" })).status, 409);
 
     const unsubscribed = new Promise<void>((resolve) => { released = resolve; });
@@ -6906,7 +7131,7 @@ async function verifyDaemonClosesWithGappedSse(t: TestContext) {
         onError: (error) => reports.push(error),
       });
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "EPERM" || (error as NodeJS.ErrnoException).code === "EACCES") {
+      if (loopbackUnavailable((error as NodeJS.ErrnoException).code)) {
         t.skip("This process cannot bind loopback sockets.");
         return;
       }
@@ -7030,7 +7255,7 @@ async function verifyDaemonSigterm(
       new Promise<string>((resolve) => lines.once("line", resolve)),
       closed.then(() => undefined),
     ]);
-    if (!line && /listen (EPERM|EACCES)/.test(stderr)) {
+    if (!line && loopbackUnavailable(/listen (EPERM|EACCES)/.exec(stderr)?.[1])) {
       t.skip("This process cannot bind loopback sockets.");
       return;
     }
@@ -7330,7 +7555,13 @@ async function verifyJsonlExec() {
       streamed,
       held.then(() => { throw new Error("Holding JSONL subprocess exited before streaming"); }),
     ]);
-    const concurrent = await launch(["--db", dbPath, "concurrent"]);
+    const blocked = await launch(["--cwd", workspace, "concurrent"]);
+    assert.equal(blocked.code, 1);
+    assert.match(blocked.diagnostics, /overlapping workspace/);
+    assert.deepEqual(blocked.records, []);
+    const otherWorkspace = path.join(tmpDir, "other-workspace");
+    await fs.mkdir(otherWorkspace);
+    const concurrent = await launch(["--db", dbPath, "--cwd", otherWorkspace, "concurrent"]);
     assert.equal(concurrent.code, 0, concurrent.diagnostics);
     assert.ok(heldChild?.kill("SIGTERM"));
     const cancelled = await held;
@@ -7772,6 +8003,9 @@ test("Steering delivers once between model calls and fences stale callers", veri
 test("Steering reports pending inputs at budget exhaustion and shutdown", verificationOptions, verifySteeringDisposition);
 test("Store recovery discards only undelivered steering from the interrupted turn", verificationOptions, verifySteeringRecovery);
 test("Workspace effects survive late cancellation, failed result writes, and reopening", verificationOptions, verifyWorkspaceEffects);
+test("Workspace write ownership protects aliases, nested roots, and re-entrant turns", verificationOptions, verifyWorkspaceWriteOwnership);
+test("Workspace leases coordinate across processes and release on process death", verificationOptions, verifyWorkspaceLeaseAcrossProcesses);
+test("Workspace leases close remaining handles after a close error", verificationOptions, verifyWorkspaceLeaseCleanup);
 test("Scoped file restore previews conflicts, keeps user edits, and reports partial failure", verificationOptions, verifyScopedFileRestoreExperiment);
 test("Project instructions retain nested precedence across compaction and reload", verificationOptions, verifyProjectInstructions);
 test("Durable follow-ups survive restart and claim FIFO entries exactly once", verificationOptions, verifyDurableFollowUps);
